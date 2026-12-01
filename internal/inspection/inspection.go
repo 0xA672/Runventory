@@ -8,6 +8,7 @@ import (
 	"io"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // Line is one log line with its 1-based position.
@@ -280,12 +281,23 @@ func StreamFilter(r io.Reader, opt FilterOptions, maxLine int) (FilterResult, er
 		ln := Line{Number: res.TotalLines, Text: text}
 
 		// Deliver this line to matches still collecting after-context.
-		for i := range open {
-			if open[i].remaining == 0 {
-				continue
+		// Compact in place as entries finish so the scan stays O(matches ever
+		// open) rather than O(lines x matches).
+		if len(open) > 0 {
+			k := 0
+			for i := range open {
+				if open[i].remaining == 0 {
+					continue
+				}
+				m := &res.Matches[open[i].idx]
+				m.After = append(m.After, ln)
+				open[i].remaining--
+				if open[i].remaining > 0 {
+					open[k] = open[i]
+					k++
+				}
 			}
-			res.Matches[open[i].idx].After = append(res.Matches[open[i].idx].After, ln)
-			open[i].remaining--
+			open = open[:k]
 		}
 
 		if opt.Pattern == nil || opt.Pattern.MatchString(text) {
@@ -436,12 +448,23 @@ func tailByScan(r io.Reader, n, maxLine int) ([]Line, error) {
 		line++
 		ring.push(Line{Number: line, Text: text})
 	}
-	return ring.snapshot(), nil
+	out := ring.snapshot()
+	// Number the window 1..n, matching the backward path. Consumers treat these
+	// numbers as positions within the returned tail.
+	for i := range out {
+		out[i].Number = i + 1
+	}
+	return out, nil
 }
 
 func truncateLine(s string, max int) string {
-	if len(s) > max {
-		return s[:max]
+	if len(s) <= max {
+		return s
 	}
-	return s
+	// Do not split a UTF-8 rune at the cut point.
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }

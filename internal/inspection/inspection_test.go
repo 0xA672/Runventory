@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSplitLines(t *testing.T) {
@@ -280,5 +281,54 @@ func TestTailLinesHandlesHugeLines(t *testing.T) {
 	}
 	if lines[1].Text != "last" {
 		t.Fatalf("last line = %q", lines[1].Text)
+	}
+}
+
+// Both tail paths must number the returned window the same way: 1..n.
+func TestTailLinesNumberingParity(t *testing.T) {
+	plain := "a\nb\nc\nd\ne\n"
+	// A line over the limit forces the forward-scan fallback.
+	withHuge := "a\nb\nc\n" + strings.Repeat("y", 2048) + "\nd\ne\n"
+	for name, content := range map[string]string{"backward": plain, "scan": withHuge} {
+		t.Run(name, func(t *testing.T) {
+			lines, err := TailLines(strings.NewReader(content), 2, 1024)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []Line{{Number: 1, Text: "d"}, {Number: 2, Text: "e"}}
+			if !reflect.DeepEqual(lines, want) {
+				t.Fatalf("lines = %#v, want %#v", lines, want)
+			}
+		})
+	}
+}
+
+// Regression guard: finished after-context entries must be dropped, otherwise
+// every line rescans every match ever opened and the scan goes quadratic.
+func TestStreamFilterManyMatchesStaysLinear(t *testing.T) {
+	const lines = 200000
+	var b strings.Builder
+	for i := 0; i < lines; i++ {
+		b.WriteString("error: line\n")
+	}
+	start := time.Now()
+	res, err := StreamFilter(strings.NewReader(b.String()), FilterOptions{
+		Pattern: regexp.MustCompile(`error: `),
+		Context: 1,
+	}, DefaultMaxLineBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.MatchCount != lines || len(res.Matches) != lines {
+		t.Fatalf("matches = %d/%d, want %d", len(res.Matches), res.MatchCount, lines)
+	}
+	if got := len(res.Matches[0].After); got != 1 {
+		t.Fatalf("first match after-context = %d lines, want 1", got)
+	}
+	if got := len(res.Matches[lines-1].After); got != 0 {
+		t.Fatalf("last match after-context = %d lines, want 0", got)
+	}
+	if elapsed := time.Since(start); elapsed > 20*time.Second {
+		t.Fatalf("scan took %s; after-context is not being compacted", elapsed)
 	}
 }

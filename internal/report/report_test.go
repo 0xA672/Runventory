@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -210,6 +213,117 @@ func TestUniqueSlugsFallbackCollision(t *testing.T) {
 	}
 	if slugs[9] == slugs[3] {
 		t.Fatalf("explicit job-3 collided with fallback: %#v", slugs)
+	}
+}
+
+// Windows treats these as device names even with an extension, so a job named
+// "con" must not produce jobs/con.log.
+func TestSlugAvoidsReservedDeviceNames(t *testing.T) {
+	cases := map[string]string{
+		"CON":     "job-con",
+		"nul":     "job-nul",
+		"AUX":     "job-aux",
+		"COM1":    "job-com1",
+		"lpt9":    "job-lpt9",
+		"con.log": "job-con.log",
+		"console": "console",
+		"com0":    "com0",
+	}
+	for in, want := range cases {
+		if got := Slug(in); got != want {
+			t.Fatalf("Slug(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestSlugKeepsNonASCII(t *testing.T) {
+	if got := Slug("部署 / Linux"); got != "部署-linux" {
+		t.Fatalf("Slug() = %q, want 部署-linux", got)
+	}
+}
+
+// Job names come from user-authored workflow YAML and must not be able to break
+// single-line report fields or inject fake log headers.
+func TestOneLineSanitizesControlCharacters(t *testing.T) {
+	got := oneLine("evil\n# ===== job: other\x1b[31m\tname\r")
+	if strings.ContainsAny(got, "\n\r\t\x1b") {
+		t.Fatalf("control characters survived: %q", got)
+	}
+	if !strings.HasPrefix(got, "evil # ===== job: other") {
+		t.Fatalf("unexpected sanitized value: %q", got)
+	}
+}
+
+func TestOneLineCapsLength(t *testing.T) {
+	got := oneLine(strings.Repeat("a", 500))
+	if n := len([]rune(got)); n > 201 {
+		t.Fatalf("length = %d runes, want <= 201", n)
+	}
+}
+
+type delayedReadCloser struct {
+	r       io.Reader
+	delay   time.Duration
+	once    sync.Once
+	onClose func()
+}
+
+func (d *delayedReadCloser) Read(p []byte) (int, error) {
+	d.once.Do(func() { time.Sleep(d.delay) })
+	return d.r.Read(p)
+}
+
+func (d *delayedReadCloser) Close() error {
+	d.onClose()
+	return nil
+}
+
+// Phase 1 is network-bound with no ordering dependency, so log reads must
+// overlap. Report order must still determine the exported file order.
+func TestExportPhaseOneRunsConcurrently(t *testing.T) {
+	const jobs = 8
+	rep := &Report{Repository: "owner/repo", RunID: 1, Attempt: 1}
+	for i := 0; i < jobs; i++ {
+		rep.Jobs = append(rep.Jobs, Job{
+			ID:         int64(i + 1),
+			Name:       fmt.Sprintf("job-%d", i+1),
+			Conclusion: "success",
+			LogStatus:  "complete",
+		})
+	}
+	var inFlight, maxInFlight int32
+	target := filepath.Join(t.TempDir(), "out")
+	sum, err := Write(rep, ExportOptions{
+		Dir: target,
+		Read: func(int64) (io.ReadCloser, error) {
+			cur := atomic.AddInt32(&inFlight, 1)
+			for {
+				old := atomic.LoadInt32(&maxInFlight)
+				if cur <= old || atomic.CompareAndSwapInt32(&maxInFlight, old, cur) {
+					break
+				}
+			}
+			return &delayedReadCloser{
+				r:       strings.NewReader("log\n"),
+				delay:   10 * time.Millisecond,
+				onClose: func() { atomic.AddInt32(&inFlight, -1) },
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&maxInFlight); got < 2 {
+		t.Fatalf("max concurrent reads = %d, want overlapping work", got)
+	}
+	if sum.Jobs != jobs {
+		t.Fatalf("exported jobs = %d, want %d", sum.Jobs, jobs)
+	}
+	for i := 0; i < jobs; i++ {
+		want := fmt.Sprintf("jobs/job-%d.log", i+1)
+		if sum.Files[i] != want {
+			t.Fatalf("file %d = %q, want %q", i, sum.Files[i], want)
+		}
 	}
 }
 

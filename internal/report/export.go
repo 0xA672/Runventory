@@ -8,13 +8,21 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/0xA672/rnv/internal/fsutil"
 )
 
 // ErrExportExists means the export target already exists and Force was not set.
 var ErrExportExists = errors.New("export target already exists")
+
+// exportConcurrency bounds how many job logs are fetched and written at once.
+// Logs are network-bound, but a modest cap keeps burst load from tripping
+// GitHub's secondary rate limits.
+const exportConcurrency = 4
 
 // ExportOptions controls report export.
 type ExportOptions struct {
@@ -152,31 +160,61 @@ func writeDir(r *Report, opt ExportOptions) (ExportSummary, error) {
 	summary := ExportSummary{Path: target}
 	written := make(map[string]bool, len(r.Jobs))
 
-	// Phase 1: stream each log straight to its authoritative file.
+	// Phase 1: stream each log straight to its authoritative file. Jobs are
+	// independent and the cost is network-bound, so fan out with bounded
+	// concurrency. Each worker writes its own file and records into its own
+	// slot; aggregation below stays in report order, so output is deterministic.
+	type phase1Result struct {
+		file    string
+		bytes   int64
+		readErr error
+		err     error
+	}
+	results := make([]phase1Result, len(r.Jobs))
+	sem := make(chan struct{}, exportConcurrency)
+	var wg sync.WaitGroup
+	for i := range r.Jobs {
+		job := &r.Jobs[i]
+		if job.LogFile == "" {
+			continue
+		}
+		wg.Add(1)
+		go func(i int, job Job) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			rc, readErr := opt.Read(job.ID)
+			if readErr != nil {
+				results[i] = phase1Result{readErr: readErr}
+				return
+			}
+			defer rc.Close()
+			n, copyErr := fsutil.WriteStreamAtomic(filepath.Join(jobsDir, filepath.Base(job.LogFile)), func(w io.Writer) (int64, error) {
+				return io.Copy(w, rc)
+			})
+			results[i] = phase1Result{file: job.LogFile, bytes: n, err: copyErr}
+		}(i, *job)
+	}
+	wg.Wait()
+
 	for i := range r.Jobs {
 		job := &r.Jobs[i]
 		if job.LogFile == "" {
 			summary.Unavailable = append(summary.Unavailable, job.Name+": "+orDash(job.LogReason))
 			continue
 		}
-		rc, readErr := opt.Read(job.ID)
-		if readErr != nil {
-			summary.Unavailable = append(summary.Unavailable, job.Name+": "+readErr.Error())
-			continue
+		res := results[i]
+		switch {
+		case res.readErr != nil:
+			summary.Unavailable = append(summary.Unavailable, job.Name+": "+res.readErr.Error())
+		case res.err != nil:
+			summary.Unavailable = append(summary.Unavailable, job.Name+": "+res.err.Error())
+		default:
+			written[res.file] = true
+			summary.Files = append(summary.Files, res.file)
+			summary.Bytes += res.bytes
+			summary.Jobs++
 		}
-		name := filepath.Base(job.LogFile)
-		bytes, copyErr := fsutil.WriteStreamAtomic(filepath.Join(jobsDir, name), func(w io.Writer) (int64, error) {
-			return io.Copy(w, rc)
-		})
-		rc.Close()
-		if copyErr != nil {
-			summary.Unavailable = append(summary.Unavailable, job.Name+": "+copyErr.Error())
-			continue
-		}
-		written[job.LogFile] = true
-		summary.Files = append(summary.Files, job.LogFile)
-		summary.Bytes += bytes
-		summary.Jobs++
 	}
 
 	// Phase 2: derive full.log from the files just written.
@@ -242,7 +280,7 @@ func writeFullLog(path, jobsDir string, r *Report, written map[string]bool) (int
 			continue
 		}
 		if _, err := fmt.Fprintf(bw, "\n# ===== job: %s (id %d) conclusion=%s log=%s =====\n",
-			job.Name, job.ID, job.Conclusion, job.LogStatus); err != nil {
+			oneLine(job.Name), job.ID, oneLine(job.Conclusion), oneLine(job.LogStatus)); err != nil {
 			f.Close()
 			return 0, err
 		}
@@ -351,6 +389,9 @@ func sweepStaleTempDirs(parent string) {
 func uniqueSlugs(jobs []Job) map[int64]string {
 	out := make(map[int64]string, len(jobs))
 	used := make(map[string]struct{}, len(jobs))
+	// next records the last suffix probed per base so repeated duplicates do
+	// not rescan from 2 each time (which is O(n^2) for many same-named jobs).
+	next := make(map[string]int, len(jobs))
 	for _, j := range jobs {
 		base := Slug(j.Name)
 		if base == "" {
@@ -358,8 +399,13 @@ func uniqueSlugs(jobs []Job) map[int64]string {
 		}
 		name := base
 		if _, taken := used[name]; taken {
-			for n := 2; ; n++ {
-				candidate := fmt.Sprintf("%s-%d", base, n)
+			// First duplicate becomes base-2, matching the historical scheme.
+			if _, ok := next[base]; !ok {
+				next[base] = 1
+			}
+			for {
+				next[base]++
+				candidate := fmt.Sprintf("%s-%d", base, next[base])
 				if _, clash := used[candidate]; !clash {
 					name = candidate
 					break
@@ -378,7 +424,9 @@ func Slug(name string) string {
 	lastDash := false
 	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
 		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '.', r == '_':
+		// Keep letters and digits from every script so non-ASCII job names stay
+		// readable in exports instead of collapsing to job-<id>.
+		case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' || r == '_':
 			b.WriteRune(r)
 			lastDash = false
 		case r == '-':
@@ -397,5 +445,35 @@ func Slug(name string) string {
 	if s == "" || s == "." || s == ".." {
 		return ""
 	}
+	if len(s) > maxSlugBytes {
+		s = s[:maxSlugBytes]
+		// Do not split a UTF-8 rune.
+		for len(s) > 0 && !utf8.RuneStart(s[len(s)]) {
+			s = s[:len(s)-1]
+		}
+		s = strings.TrimRight(s, "-.")
+	}
+	// Windows reserves device names (CON, NUL, COM1, ...) with or without an
+	// extension, so a job named "con" must not become jobs/con.log.
+	if isReservedName(s) {
+		s = "job-" + s
+	}
 	return s
+}
+
+const maxSlugBytes = 200
+
+func isReservedName(s string) bool {
+	base := s
+	if i := strings.IndexByte(base, '.'); i >= 0 {
+		base = base[:i]
+	}
+	switch base {
+	case "con", "prn", "aux", "nul":
+		return true
+	}
+	if len(base) == 4 && (strings.HasPrefix(base, "com") || strings.HasPrefix(base, "lpt")) {
+		return base[3] >= '1' && base[3] <= '9'
+	}
+	return false
 }

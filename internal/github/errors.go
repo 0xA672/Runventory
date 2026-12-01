@@ -129,7 +129,8 @@ func parseRetryAfter(v string, now time.Time) (time.Duration, error) {
 	}
 	if secs, err := parseUnix(v); err == nil {
 		d := secs.Sub(now)
-		// A bare number is a delay in seconds; a large value is an HTTP date.
+		// A bare number is a delay in seconds; a value large enough to look like
+		// an absolute epoch is treated as an absolute timestamp.
 		if secs.Year() < 2000 {
 			d = time.Duration(secs.Unix()) * time.Second
 		}

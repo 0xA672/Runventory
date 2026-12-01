@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode/utf8"
 )
 
 // jobLogRef describes where a job log lives for evidence references.
@@ -25,40 +26,40 @@ func (r *Report) WriteLLM(w io.Writer) {
 	printf("# CI run evidence\n\n")
 
 	printf("## Identity\n\n")
-	printf("repository: %s\n", r.Repository)
-	printf("branch: %s\n", orDash(r.Branch))
-	printf("commit: %s\n", orDash(r.Commit))
-	printf("workflow: %s\n", orDash(r.Workflow))
+	printf("repository: %s\n", oneLine(r.Repository))
+	printf("branch: %s\n", orDash(oneLine(r.Branch)))
+	printf("commit: %s\n", orDash(oneLine(r.Commit)))
+	printf("workflow: %s\n", orDash(oneLine(r.Workflow)))
 	if r.WorkflowPath != "" {
-		printf("workflow_path: %s\n", r.WorkflowPath)
+		printf("workflow_path: %s\n", oneLine(r.WorkflowPath))
 	}
-	printf("event: %s\n", orDash(r.Event))
+	printf("event: %s\n", orDash(oneLine(r.Event)))
 	printf("run_id: %d\n", r.RunID)
 	printf("run_number: %d\n", r.RunNumber)
 	printf("attempt: %d\n", r.Attempt)
 	if r.URL != "" {
-		printf("url: %s\n", r.URL)
+		printf("url: %s\n", oneLine(r.URL))
 	}
 
 	printf("\n## Conclusion\n\n")
-	printf("conclusion: %s\n", r.Conclusion)
-	printf("retrieval: %s (%d / %d jobs)\n", r.Retrieval.Status, r.Retrieval.RetrievedJobs, r.Retrieval.TotalJobs)
+	printf("conclusion: %s\n", oneLine(r.Conclusion))
+	printf("retrieval: %s (%d / %d jobs)\n", oneLine(r.Retrieval.Status), r.Retrieval.RetrievedJobs, r.Retrieval.TotalJobs)
 
 	if failed := r.FailedJobs(); len(failed) > 0 {
 		printf("\n## Failed jobs\n\n")
 		for _, j := range failed {
-			printf("### %s\n\n", j.Name)
+			printf("### %s\n\n", oneLine(j.Name))
 			printf("job_id: %d\n", j.ID)
-			printf("conclusion: %s\n", j.Conclusion)
-			printf("log: %s (%s, %d lines)\n", jobLogRef(j), j.LogStatus, j.LogLines)
+			printf("conclusion: %s\n", oneLine(j.Conclusion))
+			printf("log: %s (%s, %d lines)\n", oneLine(jobLogRef(j)), oneLine(j.LogStatus), j.LogLines)
 			if len(j.FailedSteps) > 0 {
 				printf("failed_steps:\n")
 				for _, s := range j.FailedSteps {
-					printf("- %s\n", s)
+					printf("- %s\n", oneLine(s))
 				}
 			}
 			if j.LogReason != "" {
-				printf("note: %s\n", j.LogReason)
+				printf("note: %s\n", oneLine(j.LogReason))
 			}
 			printf("\n")
 		}
@@ -69,10 +70,10 @@ func (r *Report) WriteLLM(w io.Writer) {
 	if findings := r.Findings(); len(findings) > 0 {
 		printf("\n## Findings (heuristic, not exhaustive)\n\n")
 		for _, f := range findings {
-			printf("### %s line %d (%s)\n\n", f.Job, f.Line, f.Kind)
-			printf("text: %s\n", f.Text)
-			printf("source: %s\n", orDash(f.Source))
-			printf("job: %s\n", f.Job)
+			printf("### %s line %d (%s)\n\n", oneLine(f.Job), f.Line, oneLine(f.Kind))
+			printf("text: %s\n", stripControl(f.Text))
+			printf("source: %s\n", orDash(oneLine(f.Source)))
+			printf("job: %s\n", oneLine(f.Job))
 			printf("location: line %d\n\n", f.Line)
 		}
 	}
@@ -80,19 +81,19 @@ func (r *Report) WriteLLM(w io.Writer) {
 	printf("\n## Logs\n\n")
 	for _, j := range r.Jobs {
 		if j.LogStatus == "missing" || j.LogStatus == "failed" {
-			printf("- %s: UNAVAILABLE — %s\n", j.Name, orDash(j.LogReason))
+			printf("- %s: UNAVAILABLE — %s\n", oneLine(j.Name), orDash(oneLine(j.LogReason)))
 			continue
 		}
-		printf("- %s: %s (%s, %d bytes, %d lines)\n", j.Name, jobLogRef(j), j.LogStatus, j.LogBytes, j.LogLines)
+		printf("- %s: %s (%s, %d bytes, %d lines)\n", oneLine(j.Name), oneLine(jobLogRef(j)), oneLine(j.LogStatus), j.LogBytes, j.LogLines)
 	}
 
 	printf("\n## Retrieval completeness\n\n")
-	printf("status: %s\n", r.Retrieval.Status)
+	printf("status: %s\n", oneLine(r.Retrieval.Status))
 	printf("retrieved: %d / %d\n", r.Retrieval.RetrievedJobs, r.Retrieval.TotalJobs)
 	if len(r.Warnings) > 0 {
 		printf("missing_or_failed:\n")
 		for _, warn := range r.Warnings {
-			printf("- %s\n", warn)
+			printf("- %s\n", oneLine(warn))
 		}
 	}
 	printf("\nnote: findings are heuristics over original logs and are not an authoritative diagnosis.\n")
@@ -137,15 +138,15 @@ func (r *Report) Markdown() string {
 	if failed := r.FailedJobs(); len(failed) > 0 {
 		b.WriteString("\n## Failed jobs and steps\n\n")
 		for _, j := range failed {
-			fmt.Fprintf(&b, "- **%s** (%s)\n", j.Name, j.Conclusion)
+			fmt.Fprintf(&b, "- **%s** (%s)\n", mdEscape(j.Name), mdEscape(j.Conclusion))
 			if len(j.FailedSteps) == 0 {
 				b.WriteString("  - (no step conclusion recorded)\n")
 			}
 			for _, s := range j.FailedSteps {
-				fmt.Fprintf(&b, "  - step: %s\n", s)
+				fmt.Fprintf(&b, "  - step: %s\n", mdEscape(s))
 			}
 			if j.LogReason != "" {
-				fmt.Fprintf(&b, "  - note: %s\n", j.LogReason)
+				fmt.Fprintf(&b, "  - note: %s\n", mdEscape(j.LogReason))
 			}
 		}
 	}
@@ -185,8 +186,41 @@ func orDash(s string) string {
 }
 
 func mdEscape(s string) string {
+	s = stripControl(s)
 	s = strings.ReplaceAll(s, "`", "'")
 	s = strings.ReplaceAll(s, "|", "\\|")
-	s = strings.ReplaceAll(s, "\n", " ")
 	return s
+}
+
+// stripControl replaces newlines and tabs with spaces and drops other C0/C1
+// control characters. Job names come from user-authored workflow YAML, so they
+// can carry ANSI escapes or fake section markers into derived artifacts.
+func stripControl(s string) string {
+	var b strings.Builder
+	changed := false
+	for _, r := range s {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			b.WriteByte(' ')
+			changed = true
+		case r < 0x20 || (r >= 0x7f && r < 0xa0):
+			changed = true
+		default:
+			b.WriteRune(r)
+		}
+	}
+	if !changed {
+		return s
+	}
+	return b.String()
+}
+
+// oneLine makes a value safe for a single-line report field or log header.
+func oneLine(s string) string {
+	s = strings.Join(strings.Fields(stripControl(s)), " ")
+	const max = 200
+	if utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	return string([]rune(s)[:max]) + "…"
 }

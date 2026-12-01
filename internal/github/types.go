@@ -25,6 +25,11 @@ func (r Repo) Validate() error {
 		if strings.ContainsAny(s, "/ \t\n") {
 			return fmt.Errorf("invalid repository name %q", s)
 		}
+		// PathEscape leaves dots alone, so "." and ".." would traverse at a
+		// proxy even though they are escaped.
+		if s == "." || s == ".." || strings.HasPrefix(s, ".") {
+			return fmt.Errorf("invalid repository name %q", s)
+		}
 	}
 	return nil
 }

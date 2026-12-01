@@ -308,6 +308,12 @@ func TestInvalidRepoRejectedBeforeRequest(t *testing.T) {
 	if _, err := c.GetRun(context.Background(), Repo{Owner: "", Name: ""}, 1, 0); err == nil {
 		t.Fatal("expected validation error")
 	}
+	// PathEscape leaves dots alone, so these would traverse at a proxy.
+	for _, name := range []string{".", "..", ".git", "..secret"} {
+		if _, err := c.GetRun(context.Background(), Repo{Owner: "o", Name: name}, 1, 0); err == nil {
+			t.Fatalf("repo name %q was accepted", name)
+		}
+	}
 }
 
 func TestRateLimitWaitParsing(t *testing.T) {
@@ -337,5 +343,150 @@ func TestMessageFromBodyTruncates(t *testing.T) {
 	}
 	if got := messageFromBody(nil, "fallback"); got != "fallback" {
 		t.Fatalf("fallback = %q", got)
+	}
+}
+
+// A large retry budget must never turn backoff into a zero or negative delay,
+// which would spin through the remaining attempts.
+func TestBackoffBoundedForLargeAttempts(t *testing.T) {
+	c := NewClient("")
+	c.RetryBase = time.Millisecond
+	c.MaxWait = 5 * time.Second
+	for _, attempt := range []int{-1, 0, 10, 63, 64, 1000} {
+		if d := c.backoff(attempt); d <= 0 || d > c.MaxWait {
+			t.Fatalf("backoff(%d) = %v, want (0, %v]", attempt, d, c.MaxWait)
+		}
+	}
+}
+
+func TestSecondaryRateLimitIsRetried(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `{"message":"You have exceeded a secondary rate limit"}`)
+			return
+		}
+		io.WriteString(w, `{"id":7,"run_attempt":1}`)
+	}))
+	defer srv.Close()
+	c := testClient(t, srv.URL)
+	run, err := c.GetRun(context.Background(), Repo{Owner: "o", Name: "r"}, 7, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.ID != 7 || atomic.LoadInt32(&calls) != 2 {
+		t.Fatalf("run = %#v calls = %d", run, calls)
+	}
+}
+
+// A 403 naming a secondary limit is a rate limit, not a bad token.
+func TestSecondaryRateLimitExhaustedIsRateLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, `{"message":"You have exceeded a secondary rate limit"}`)
+	}))
+	defer srv.Close()
+	c := testClient(t, srv.URL)
+	c.MaxRetries = 0
+	_, err := c.GetRun(context.Background(), Repo{Owner: "o", Name: "r"}, 7, 0)
+	if !IsKind(err, KindRateLimit) {
+		t.Fatalf("err = %v, want KindRateLimit", err)
+	}
+}
+
+// A bare 429 (no Retry-After, no X-RateLimit-*) must still be retried.
+func TestTooManyRequestsWithoutHeadersIsRetried(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			io.WriteString(w, `{"message":"slow down"}`)
+			return
+		}
+		io.WriteString(w, `{"id":11,"run_attempt":1}`)
+	}))
+	defer srv.Close()
+	c := testClient(t, srv.URL)
+	run, err := c.GetRun(context.Background(), Repo{Owner: "o", Name: "r"}, 11, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.ID != 11 || atomic.LoadInt32(&calls) != 2 {
+		t.Fatalf("run = %#v calls = %d", run, calls)
+	}
+}
+
+// Log bodies must not inherit the JSON client's whole-request timeout, and the
+// download client must still strip the token on cross-host redirects.
+func TestDownloadClientIsSeparateFromJSONClient(t *testing.T) {
+	c := NewClient("tok")
+	if c.HTTP.Timeout == 0 {
+		t.Fatal("JSON client should keep a whole-request timeout")
+	}
+	dc := c.downloadClient()
+	if dc.Timeout != 0 {
+		t.Fatalf("download client timeout = %v, want none", dc.Timeout)
+	}
+	if dc.CheckRedirect == nil {
+		t.Fatal("download client must set CheckRedirect to strip tokens cross-host")
+	}
+	if dc == c.HTTP {
+		t.Fatal("download client must not reuse the JSON client")
+	}
+}
+
+func TestDownloadJobLogReadsSlowBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, _ := w.(http.Flusher)
+		for _, part := range []string{"one", "two", "three"} {
+			io.WriteString(w, part)
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}))
+	defer srv.Close()
+	c := testClient(t, srv.URL)
+	rc, err := c.DownloadJobLog(context.Background(), Repo{Owner: "o", Name: "r"}, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	body, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != "onetwothree" {
+		t.Fatalf("body = %q", body)
+	}
+}
+
+// Pagination stops when Link says there is no next page, even if total_count
+// is inconsistent with what was returned.
+func TestListRunsStopsWhenLinkHasNoNext(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&calls, 1)
+		if n == 1 {
+			w.Header().Set("Link", `</x?page=2>; rel="next"`)
+			io.WriteString(w, `{"total_count":99,"workflow_runs":[{"id":1,"name":"ci"}]}`)
+			return
+		}
+		// A Link header without rel="next" means this is the last page, even
+		// though total_count disagrees.
+		w.Header().Set("Link", `</x?page=1>; rel="prev"`)
+		io.WriteString(w, `{"total_count":99,"workflow_runs":[{"id":2,"name":"ci"}]}`)
+	}))
+	defer srv.Close()
+	c := testClient(t, srv.URL)
+	c.MaxPages = 5
+	runs, err := c.ListRuns(context.Background(), Repo{Owner: "o", Name: "r"}, RunFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 2 || atomic.LoadInt32(&calls) != 2 {
+		t.Fatalf("runs = %d calls = %d", len(runs), calls)
 	}
 }

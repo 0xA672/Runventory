@@ -133,11 +133,84 @@ func ReadZip(path string, lim Limits) ([]File, error) {
 	return files, nil
 }
 
+// Sentinel errors raised by capWriter. ExtractTo maps them to the entry-aware
+// messages callers see.
+var (
+	errFileCap  = errors.New("entry exceeds the per-file size cap")
+	errTotalCap = errors.New("archive exceeds the total size cap")
+)
+
+// capWriter enforces both size caps before any byte reaches the destination, so
+// a cap violation can never leak more than the cap itself into dst. This makes
+// the bound structural rather than a property of the checks that follow the
+// copy (and independent of how the zip reader treats declared sizes).
+type capWriter struct {
+	w          io.Writer
+	fileLeft   int64
+	totalLeft  int64
+	entryBytes int64
+	err        error
+}
+
+// beginEntry starts a new entry: the per-file budget is restored, the total
+// budget is not. A terminal cap error is deliberately not cleared.
+func (c *capWriter) beginEntry(fileCap int64) {
+	c.fileLeft = fileCap
+	c.entryBytes = 0
+}
+
+func (c *capWriter) Write(p []byte) (int, error) {
+	if c.err != nil {
+		return 0, c.err
+	}
+	allowed := int64(len(p))
+	overFile := allowed > c.fileLeft
+	if overFile {
+		allowed = c.fileLeft
+	}
+	overTotal := allowed > c.totalLeft
+	if overTotal {
+		allowed = c.totalLeft
+	}
+	m, err := c.w.Write(p[:allowed])
+	c.fileLeft -= int64(m)
+	c.totalLeft -= int64(m)
+	c.entryBytes += int64(m)
+	if err != nil {
+		return m, err
+	}
+	switch {
+	case overFile:
+		c.err = errFileCap
+	case overTotal:
+		c.err = errTotalCap
+	}
+	if c.err != nil {
+		return m, c.err
+	}
+	return m, nil
+}
+
+func capError(err error, name string, lim Limits) error {
+	switch {
+	case errors.Is(err, errFileCap):
+		return fmt.Errorf("archive entry %q exceeds %d bytes", name, lim.MaxFileBytes)
+	case errors.Is(err, errTotalCap):
+		return fmt.Errorf("archive expands beyond %d bytes", lim.MaxTotalBytes)
+	default:
+		return fmt.Errorf("read archive entry %q: %w", name, err)
+	}
+}
+
 // ExtractTo streams the archive's entries into dst in archive order.
 //
 // Entry boundaries are made explicit with a single newline: when an entry does
 // not end with one, a newline is inserted before the next entry. Nothing else
 // is rewritten, and no headers are added.
+//
+// Both size caps are enforced while writing, so dst never receives more than
+// MaxTotalBytes. On error dst may hold a partial prefix bounded by the caps;
+// callers that need all-or-nothing must write to a scratch file first.
 func ExtractTo(dst io.Writer, path string, lim Limits) (Stats, error) {
 	zr, err := zip.OpenReader(path)
 	if err != nil {
@@ -149,8 +222,14 @@ func ExtractTo(dst io.Writer, path string, lim Limits) (Stats, error) {
 	var (
 		stats Stats
 		last  byte
-		sink  = &lastByteWriter{w: dst, last: &last}
 	)
+	sink := &capWriter{
+		w:         &lastByteWriter{w: dst, last: &last},
+		totalLeft: lim.MaxTotalBytes,
+	}
+	// One buffer for every entry: otherwise io.Copy allocates 32 KiB per entry.
+	buf := make([]byte, 32*1024)
+
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
 			continue
@@ -161,31 +240,30 @@ func ExtractTo(dst io.Writer, path string, lim Limits) (Stats, error) {
 		if stats.Entries >= lim.MaxEntries {
 			return stats, fmt.Errorf("archive has more than %d entries", lim.MaxEntries)
 		}
-		if stats.Entries > 0 && last != '\n' {
-			if _, err := sink.Write([]byte{'\n'}); err != nil {
-				return stats, err
+		// Join on content actually written: an empty leading entry contributes
+		// no boundary of its own, so it must not inject a newline either.
+		if stats.Bytes > 0 && last != '\n' {
+			if _, err := sink.Write(newline); err != nil {
+				return stats, capError(err, f.Name, lim)
 			}
 		}
+		sink.beginEntry(lim.MaxFileBytes)
 		rc, err := f.Open()
 		if err != nil {
 			return stats, fmt.Errorf("read archive entry %q: %w", f.Name, err)
 		}
-		n, copyErr := io.Copy(sink, io.LimitReader(rc, lim.MaxFileBytes+1))
+		_, copyErr := io.CopyBuffer(sink, rc, buf)
 		rc.Close()
+		stats.Bytes += sink.entryBytes
 		if copyErr != nil {
-			return stats, fmt.Errorf("read archive entry %q: %w", f.Name, copyErr)
-		}
-		if n > lim.MaxFileBytes {
-			return stats, fmt.Errorf("archive entry %q exceeds %d bytes", f.Name, lim.MaxFileBytes)
-		}
-		stats.Bytes += n
-		if stats.Bytes > lim.MaxTotalBytes {
-			return stats, fmt.Errorf("archive expands beyond %d bytes", lim.MaxTotalBytes)
+			return stats, capError(copyErr, f.Name, lim)
 		}
 		stats.Entries++
 	}
 	return stats, nil
 }
+
+var newline = []byte{'\n'}
 
 type lastByteWriter struct {
 	w    io.Writer

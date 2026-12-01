@@ -16,7 +16,8 @@ import (
 )
 
 // Version is part of the on-disk layout. Bumping it invalidates old entries.
-const Version = "v1"
+// v2: path components are case-folded and charset-filtered.
+const Version = "v2"
 
 // Store is a local cache rooted at a directory.
 type Store struct {
@@ -43,13 +44,49 @@ func DefaultDir(override string) (string, error) {
 func New(root string) *Store { return &Store{Root: root} }
 
 func sanitize(part string) string {
-	part = strings.ReplaceAll(part, "\\", "_")
-	part = strings.ReplaceAll(part, "/", "_")
-	part = strings.TrimSpace(part)
-	if part == "" || part == "." || part == ".." {
+	var b strings.Builder
+	for _, r := range part {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
+			r == '-', r == '_', r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	// Windows silently drops trailing dots, so "repo." and "repo" would
+	// otherwise alias one directory. Case folding makes a user-supplied --repo
+	// hit the entry the API canonicalised (macOS and Windows default
+	// filesystems are case-insensitive anyway).
+	s := strings.ToLower(strings.TrimRight(b.String(), "."))
+	if strings.Trim(s, ".") == "" {
+		// "", ".", ".." and friends name nothing and could traverse.
 		return "_"
 	}
-	return part
+	if isWindowsReservedName(s) {
+		return "_" + s
+	}
+	return s
+}
+
+// isWindowsReservedName reports whether s names a reserved Windows device. The
+// reserves apply with an extension too: NUL.txt is still NUL.
+func isWindowsReservedName(s string) bool {
+	base := s
+	if i := strings.IndexByte(base, '.'); i >= 0 {
+		base = base[:i]
+	}
+	switch base {
+	case "con", "prn", "aux", "nul":
+		return true
+	}
+	if len(base) == 4 {
+		prefix := base[:3]
+		if (prefix == "com" || prefix == "lpt") && base[3] >= '1' && base[3] <= '9' {
+			return true
+		}
+	}
+	return false
 }
 
 // RunDir is the directory holding one attempt of a run.
@@ -98,10 +135,25 @@ type RunEntry struct {
 	Run      github.Run `json:"run"`
 }
 
-// SaveRun caches run metadata for a repository.
-func (s *Store) SaveRun(repo github.Repo, run github.Run) error {
+// ErrRunNotComplete is returned when metadata for a run that has not finished is
+// offered for caching. Only a completed run's metadata is final, so caching it
+// is the only way a cache hit can never be stale.
+var ErrRunNotComplete = errors.New("refusing to cache metadata for a run that has not completed")
+
+func checkCacheable(run github.Run) error {
 	if run.ID == 0 {
 		return errors.New("cannot cache run with no ID")
+	}
+	if !run.Complete() {
+		return fmt.Errorf("%w: run %d has status %q", ErrRunNotComplete, run.ID, run.Status)
+	}
+	return nil
+}
+
+// SaveRun caches run metadata for a repository.
+func (s *Store) SaveRun(repo github.Repo, run github.Run) error {
+	if err := checkCacheable(run); err != nil {
+		return err
 	}
 	return writeJSON(s.runFile(repo, run.ID, run.Attempt, "run.json"),
 		RunEntry{CachedAt: time.Now().UTC(), Run: run})
@@ -123,12 +175,17 @@ type JobsEntry struct {
 	Jobs     []github.Job `json:"jobs"`
 }
 
-// SaveJobs caches job metadata for an attempt.
-func (s *Store) SaveJobs(repo github.Repo, runID int64, attempt int, jobs []github.Job) error {
+// SaveJobs caches job metadata for an attempt. The run carries the attempt and
+// the completion state the cache key and the invariant depend on.
+func (s *Store) SaveJobs(repo github.Repo, run github.Run, jobs []github.Job) error {
+	if err := checkCacheable(run); err != nil {
+		return err
+	}
+	attempt := run.Attempt
 	if attempt <= 0 {
 		attempt = 1
 	}
-	return writeJSON(s.runFile(repo, runID, attempt, "jobs.json"),
+	return writeJSON(s.runFile(repo, run.ID, attempt, "jobs.json"),
 		JobsEntry{CachedAt: time.Now().UTC(), Jobs: jobs})
 }
 

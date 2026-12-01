@@ -1,6 +1,9 @@
 package inspection
 
 import (
+	"bytes"
+	"fmt"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -116,5 +119,166 @@ func TestExtractErrorsDedupeAndCap(t *testing.T) {
 	got = ExtractErrors(content, 10)
 	if len(got) != 2 {
 		t.Fatalf("dedupe not applied: %#v", got)
+	}
+}
+
+// Streaming is the implementation the CLI uses, so it must agree with the
+// in-memory filter exactly: same lines, same numbering, same context, same cap.
+func TestStreamFilterMatchesFilter(t *testing.T) {
+	contents := []string{
+		"",
+		"a\nb\n",
+		"a\nb",
+		"error 1\nerror 2\nerror 3\n",
+		"l1\nl2\nboom error\nl4\nl5\nl6\n",
+		"\n\n\nerror\n",
+		"a\n\nb\nerror\nc\n",
+	}
+	patterns := []string{"", "error", "a", "nomatch"}
+	for _, content := range contents {
+		for _, pat := range patterns {
+			for _, ctx := range []int{0, 1, 2, 5} {
+				for _, max := range []int{0, 1, 2} {
+					opt := FilterOptions{Context: ctx, MaxMatches: max}
+					if pat != "" {
+						opt.Pattern = regexp.MustCompile(pat)
+					}
+					want := Filter(SplitLines([]byte(content)), opt)
+					got, err := StreamFilter(strings.NewReader(content), opt, DefaultMaxLineBytes)
+					if err != nil {
+						t.Fatalf("pattern %q ctx %d max %d: %v", pat, ctx, max, err)
+					}
+					if !reflect.DeepEqual(got, want) {
+						t.Fatalf("pattern %q ctx %d max %d on %q:\nstream = %#v\nmemory = %#v",
+							pat, ctx, max, content, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+// An over-long line must be matched on a bounded prefix and reported, not
+// buffered whole and not skipped.
+func TestStreamFilterTruncatesLongLines(t *testing.T) {
+	long := strings.Repeat("x", 4096)
+	content := "short\nerror " + long + "\ntail\n"
+	got, err := StreamFilter(strings.NewReader(content),
+		FilterOptions{Pattern: regexp.MustCompile("^error")}, 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TotalLines != 3 {
+		t.Fatalf("total lines = %d, want 3", got.TotalLines)
+	}
+	if got.TruncatedLines != 1 {
+		t.Fatalf("truncated lines = %d, want 1", got.TruncatedLines)
+	}
+	if got.MatchCount != 1 || len(got.Matches) != 1 {
+		t.Fatalf("matches = %#v", got.Matches)
+	}
+	if len(got.Matches[0].Text) != 256 {
+		t.Fatalf("matched text length = %d, want 256", len(got.Matches[0].Text))
+	}
+}
+
+// Output is reported per line, so matching is per line too.
+func TestStreamFilterMatchesPerLine(t *testing.T) {
+	got, err := StreamFilter(strings.NewReader("a\nb\n"),
+		FilterOptions{Pattern: regexp.MustCompile("a\nb")}, DefaultMaxLineBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.MatchCount != 0 {
+		t.Fatalf("a cross-line pattern must not match: %#v", got.Matches)
+	}
+}
+
+func TestStreamErrorsMatchesExtractErrors(t *testing.T) {
+	content := []byte("setting up\n##[error]Process completed with exit code 1\nok\n" +
+		"--- FAIL: TestThing\nerror: cannot find value\nPASS\n" +
+		"make: *** [Makefile:3: test] Error 2\nerror: cannot find value\n")
+	for _, max := range []int{0, 1, 2, 50} {
+		want := ExtractErrors(content, max)
+		got, err := StreamErrors(bytes.NewReader(content), max, DefaultMaxLineBytes)
+		if err != nil {
+			t.Fatalf("max %d: %v", max, err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("max %d:\nstream = %#v\nmemory = %#v", max, got, want)
+		}
+	}
+}
+
+func TestTailLines(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		n       int
+		want    []string
+	}{
+		{"fewer than requested", "a\nb\n", 5, []string{"a", "b"}},
+		{"exact", "a\nb\nc\n", 3, []string{"a", "b", "c"}},
+		{"last two", "a\nb\nc\n", 2, []string{"b", "c"}},
+		{"no trailing newline", "a\nb\nc", 2, []string{"b", "c"}},
+		{"empty", "", 3, []string{}},
+		{"single line without newline", "only", 3, []string{"only"}},
+		{"trailing blank line", "a\n\n", 2, []string{"a", ""}},
+		{"crlf preserved", "a\r\nb\r\n", 2, []string{"a\r", "b\r"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lines, err := TailLines(strings.NewReader(tc.content), tc.n, DefaultMaxLineBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := make([]string, len(lines))
+			for i, ln := range lines {
+				got[i] = ln.Text
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("tail = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
+
+// The tail must be found across chunk boundaries, not only within one read.
+func TestTailLinesAcrossChunks(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 20000; i++ {
+		fmt.Fprintf(&b, "line %05d\n", i)
+	}
+	lines, err := TailLines(strings.NewReader(b.String()), 3, DefaultMaxLineBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"line 19997", "line 19998", "line 19999"}
+	got := make([]string, len(lines))
+	for i, ln := range lines {
+		got[i] = ln.Text
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("tail = %#v, want %#v", got, want)
+	}
+}
+
+// A log whose single line exceeds the line limit falls back to a streaming
+// scan, still bounded, instead of buffering the whole line.
+func TestTailLinesHandlesHugeLines(t *testing.T) {
+	long := strings.Repeat("y", 200*1024)
+	content := "first\n" + long + "\nlast\n"
+	lines, err := TailLines(strings.NewReader(content), 2, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) != 2 {
+		t.Fatalf("tail length = %d, want 2", len(lines))
+	}
+	if len(lines[0].Text) != 1024 {
+		t.Fatalf("huge line not truncated: %d bytes", len(lines[0].Text))
+	}
+	if lines[1].Text != "last" {
+		t.Fatalf("last line = %q", lines[1].Text)
 	}
 }

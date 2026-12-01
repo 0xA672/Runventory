@@ -21,6 +21,9 @@ import (
 )
 
 // Exit codes. Retrieval success and CI success are separate concepts.
+//
+// ExitInterrupted follows the Unix convention of 128+SIGINT so scripts can tell
+// a user interrupt apart from a genuine network or API failure.
 const (
 	ExitOK          = 0
 	ExitFailure     = 1
@@ -29,6 +32,7 @@ const (
 	ExitUnavailable = 4
 	ExitNetwork     = 5
 	ExitIncomplete  = 6
+	ExitInterrupted = 130
 )
 
 // App holds the injectable parts of the CLI.
@@ -185,9 +189,13 @@ func (a *App) newClient(opt Options, creds github.Credentials) *github.Client {
 		c.BaseURL = opt.BaseURL
 	}
 	if a.HTTPClient != nil {
+		// An injected client's transport policy (including its timeout) belongs
+		// to the injector, so it is used as-is.
 		c.HTTP = a.HTTPClient
-	}
-	if opt.Timeout > 0 && opt.Timeout < 120*time.Second {
+	} else if opt.Timeout > 0 {
+		// --timeout bounds the whole operation through the context; this bounds
+		// a single request, and must be able to raise the default as well as
+		// lower it.
 		c.HTTP.Timeout = opt.Timeout
 	}
 	c.Logf = func(format string, args ...any) { a.debugf(format, args...) }
@@ -218,7 +226,7 @@ func execGit(ctx context.Context, dir string, args ...string) (string, error) {
 // loadJobs returns job metadata, consulting the cache for completed runs.
 func (a *App) loadJobs(ctx context.Context, c *github.Client, store *cache.Store, resolved discovery.Resolved) ([]github.Job, error) {
 	run := resolved.Selection.Run
-	if !a.refreshMostRecent() && run.Status == "completed" {
+	if !a.refreshMostRecent() && run.Complete() {
 		if jobs, ok, err := store.LoadJobs(resolved.Repo, run.ID, run.Attempt); err == nil && ok {
 			a.debugf("using cached job metadata for run %d", run.ID)
 			return jobs, nil
@@ -228,8 +236,10 @@ func (a *App) loadJobs(ctx context.Context, c *github.Client, store *cache.Store
 	if err != nil {
 		return nil, err
 	}
-	if run.Status == "completed" {
-		if err := store.SaveJobs(resolved.Repo, run.ID, run.Attempt, jobs); err != nil {
+	if run.Complete() {
+		// Only completed runs have final job metadata; the store enforces this
+		// as well, so a future caller cannot bypass it.
+		if err := store.SaveJobs(resolved.Repo, run, jobs); err != nil {
 			a.debugf("could not cache job metadata: %v", err)
 		}
 	}
@@ -294,8 +304,14 @@ func exitCodeFor(err error) int {
 	case errors.Is(err, discovery.ErrNoMatchingRun), errors.Is(err, discovery.ErrNoMatchingJob):
 		return ExitUnavailable
 	case errors.Is(err, discovery.ErrAmbiguousRun):
-		return ExitUsage
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		// Ambiguity is an environmental condition, not a bad invocation: the
+		// requested run exists, it just cannot be singled out unambiguously.
+		return ExitUnavailable
+	case errors.Is(err, context.Canceled):
+		// An interrupt is not a network failure, and scripts need to tell the
+		// two apart.
+		return ExitInterrupted
+	case errors.Is(err, context.DeadlineExceeded):
 		return ExitNetwork
 	case errors.Is(err, discovery.ErrGitUnavailable), errors.Is(err, discovery.ErrNoGitHubRemote),
 		errors.Is(err, discovery.ErrAmbiguousRepo):

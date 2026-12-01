@@ -49,6 +49,9 @@ type Run struct {
 	HTMLURL      string    `json:"html_url"`
 }
 
+// Complete reports whether the run finished executing.
+func (r Run) Complete() bool { return r.Status == "completed" }
+
 // WorkflowLabel is the most specific human label available for the workflow.
 func (r Run) WorkflowLabel() string {
 	if r.Name != "" {

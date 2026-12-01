@@ -167,43 +167,44 @@ func (a *App) printJobDetail(job github.Job, jr report.Job, logPath string, opt 
 	}
 }
 
-// printLogTail prints the last n lines of a job log with an explicit label.
+// printLogTail prints the last n lines of a job log with an explicit label. The
+// tail is read backward in bounded chunks, so a large log costs only its tail.
 func (a *App) printLogTail(logPath string, n int) {
 	if logPath == "" {
 		return
 	}
-	data, err := os.ReadFile(logPath)
-	if err != nil || len(data) == 0 {
+	f, err := os.Open(logPath)
+	if err != nil {
 		return
 	}
-	lines := inspection.SplitLines(data)
-	if len(lines) == 0 {
+	defer f.Close()
+	lines, err := inspection.TailLines(f, n, inspection.DefaultMaxLineBytes)
+	if err != nil || len(lines) == 0 {
 		return
 	}
-	from := len(lines) - n
-	if from < 0 {
-		from = 0
-	}
-	fmt.Fprintf(a.Stdout, "\nLog tail (last %d of %d lines)\n", len(lines)-from, len(lines))
-	for _, ln := range lines[from:] {
+	fmt.Fprintf(a.Stdout, "\nLog tail (last %d lines)\n", len(lines))
+	for _, ln := range lines {
 		fmt.Fprintf(a.Stdout, "  %s\n", ln.Text)
 	}
 }
 
-// extractFindings reads retrieved logs and extracts heuristic error lines.
+// extractFindings streams retrieved logs and extracts heuristic error lines.
 func (a *App) extractFindings(resolved discovery.Resolved, results []retrieval.JobResult) map[int64][]inspection.Finding {
 	out := make(map[int64][]inspection.Finding, len(results))
 	for _, res := range results {
 		if !res.State.Retrieved() || res.Path == "" {
 			continue
 		}
-		data, err := os.ReadFile(res.Path)
+		f, err := os.Open(res.Path)
 		if err != nil {
 			continue
 		}
-		if fs := inspection.ExtractErrors(data, 50); len(fs) > 0 {
-			out[res.Job.ID] = fs
+		fs, err := inspection.StreamErrors(f, 50, inspection.DefaultMaxLineBytes)
+		f.Close()
+		if err != nil || len(fs) == 0 {
+			continue
 		}
+		out[res.Job.ID] = fs
 	}
 	return out
 }

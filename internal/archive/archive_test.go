@@ -3,6 +3,8 @@ package archive
 import (
 	"archive/zip"
 	"bytes"
+	"fmt"
+	"hash/crc32"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -157,7 +159,11 @@ func TestExtractToRejectsTraversal(t *testing.T) {
 	}
 }
 
-func TestExtractToEnforcesSizeDuringStreaming(t *testing.T) {
+// The pre-check rejects an entry whose *declared* size is over the cap before a
+// single byte is streamed. The old test named this "enforced during streaming";
+// naming it after what it actually covers keeps the gap visible, and the forged
+// tests below cover the streaming path.
+func TestExtractToRejectsOversizeDeclaredEntry(t *testing.T) {
 	path := writeZip(t, func(zw *zip.Writer) {
 		addFile(t, zw, "big.txt", bytes.Repeat([]byte("a"), 4096), 0)
 	})
@@ -166,7 +172,185 @@ func TestExtractToEnforcesSizeDuringStreaming(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected a size error")
 	}
+	if !strings.Contains(err.Error(), "exceeds 512 bytes") {
+		t.Fatalf("err = %v, want the per-file cap message", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("content was written before rejection: %q", buf.String())
+	}
+}
+
+// An empty entry contributes no content, so it must not contribute a boundary
+// either: the only newline ever emitted separates two entries that both have
+// bytes.
+func TestExtractToEmptyEntryJoinRule(t *testing.T) {
+	cases := []struct {
+		name    string
+		entries [][]byte
+		want    string
+	}{
+		{"leading empty", [][]byte{nil, []byte("data\n")}, "data\n"},
+		{"two leading empties", [][]byte{nil, nil, []byte("z")}, "z"},
+		{"middle empty", [][]byte{[]byte("a"), nil, []byte("b")}, "a\nb"},
+		{"trailing empty", [][]byte{[]byte("x"), nil}, "x\n"},
+		{"only empty", [][]byte{nil}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeZip(t, func(zw *zip.Writer) {
+				for i, data := range tc.entries {
+					addFile(t, zw, fmt.Sprintf("%d_job.txt", i+1), data, 0)
+				}
+			})
+			var buf bytes.Buffer
+			stats, err := ExtractTo(&buf, path, DefaultLimits())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := buf.String(); got != tc.want {
+				t.Fatalf("joined = %q, want %q", got, tc.want)
+			}
+			if stats.Entries != len(tc.entries) {
+				t.Fatalf("entries = %d, want %d", stats.Entries, len(tc.entries))
+			}
+		})
+	}
+}
+
+// rawZipEntry describes one hand-assembled entry whose declared uncompressed
+// size may disagree with the stored payload. archive/zip.Writer always writes
+// honest sizes, so it cannot reach the reader-side cap enforcement at all.
+type rawZipEntry struct {
+	name     string
+	declared uint32
+	data     []byte
+}
+
+func put16(b *bytes.Buffer, v uint16) {
+	var tmp [2]byte
+	tmp[0], tmp[1] = byte(v), byte(v>>8)
+	b.Write(tmp[:])
+}
+
+func put32(b *bytes.Buffer, v uint32) {
+	var tmp [4]byte
+	tmp[0], tmp[1], tmp[2], tmp[3] = byte(v), byte(v>>8), byte(v>>16), byte(v>>24)
+	b.Write(tmp[:])
+}
+
+// writeRawZip assembles a store-method ZIP by hand so the declared uncompressed
+// sizes can lie about the payload.
+func writeRawZip(t *testing.T, entries []rawZipEntry) string {
+	t.Helper()
+	var buf bytes.Buffer
+	type central struct {
+		name     string
+		crc      uint32
+		comp     uint32
+		declared uint32
+		offset   uint32
+	}
+	var dir []central
+
+	for _, e := range entries {
+		offset := uint32(buf.Len())
+		crc := crc32.ChecksumIEEE(e.data)
+		buf.WriteString("PK\x03\x04")
+		put16(&buf, 20)                  // version needed
+		put16(&buf, 0)                   // flags: no data descriptor
+		put16(&buf, 0)                   // method: store
+		put16(&buf, 0)                   // mod time
+		put16(&buf, 0x21)                // mod date
+		put32(&buf, crc)                 // crc32
+		put32(&buf, uint32(len(e.data))) // compressed size: honest
+		put32(&buf, e.declared)          // uncompressed size: possibly a lie
+		put16(&buf, uint16(len(e.name))) // name length
+		put16(&buf, 0)                   // extra length
+		buf.WriteString(e.name)
+		buf.Write(e.data)
+		dir = append(dir, central{
+			name:     e.name,
+			crc:      crc,
+			comp:     uint32(len(e.data)),
+			declared: e.declared,
+			offset:   offset,
+		})
+	}
+
+	cdStart := uint32(buf.Len())
+	for _, d := range dir {
+		buf.WriteString("PK\x01\x02")
+		put16(&buf, 20)                  // version made by
+		put16(&buf, 20)                  // version needed
+		put16(&buf, 0)                   // flags
+		put16(&buf, 0)                   // method
+		put16(&buf, 0)                   // mod time
+		put16(&buf, 0x21)                // mod date
+		put32(&buf, d.crc)               // crc32
+		put32(&buf, d.comp)              // compressed size
+		put32(&buf, d.declared)          // uncompressed size
+		put16(&buf, uint16(len(d.name))) // name length
+		put16(&buf, 0)                   // extra length
+		put16(&buf, 0)                   // comment length
+		put16(&buf, 0)                   // disk number start
+		put16(&buf, 0)                   // internal attributes
+		put32(&buf, 0)                   // external attributes
+		put32(&buf, d.offset)            // local header offset
+		buf.WriteString(d.name)
+	}
+	cdSize := uint32(buf.Len()) - cdStart
+
+	buf.WriteString("PK\x05\x06")
+	put16(&buf, 0)
+	put16(&buf, 0)
+	put16(&buf, uint16(len(dir)))
+	put16(&buf, uint16(len(dir)))
+	put32(&buf, cdSize)
+	put32(&buf, cdStart)
+	put16(&buf, 0)
+
+	path := filepath.Join(t.TempDir(), "forged.zip")
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// A header that understates an entry's size must never push more than the caps
+// into the destination, whether the rejection comes from the caps or from the
+// zip reader detecting the mismatch.
+func TestExtractToRejectsForgedFileSize(t *testing.T) {
+	path := writeRawZip(t, []rawZipEntry{
+		{name: "1_job.txt", declared: 10, data: bytes.Repeat([]byte("a"), 4096)},
+	})
+	var buf bytes.Buffer
+	_, err := ExtractTo(&buf, path, Limits{MaxEntries: 4, MaxFileBytes: 512, MaxTotalBytes: 2048})
+	if err == nil {
+		t.Fatal("expected a rejection for a forged entry size")
+	}
 	if buf.Len() > 512 {
-		t.Fatalf("wrote %d bytes past the cap", buf.Len())
+		t.Fatalf("wrote %d bytes past the per-file cap", buf.Len())
+	}
+}
+
+// Many understated entries must not add up past the total cap either.
+func TestExtractToRejectsForgedTotalSize(t *testing.T) {
+	var entries []rawZipEntry
+	for i := 0; i < 8; i++ {
+		entries = append(entries, rawZipEntry{
+			name:     fmt.Sprintf("%d_job.txt", i+1),
+			declared: 10,
+			data:     bytes.Repeat([]byte("a"), 1024),
+		})
+	}
+	path := writeRawZip(t, entries)
+
+	var buf bytes.Buffer
+	_, err := ExtractTo(&buf, path, Limits{MaxEntries: 32, MaxFileBytes: 512, MaxTotalBytes: 600})
+	if err == nil {
+		t.Fatal("expected a rejection for forged entry sizes")
+	}
+	if buf.Len() > 600 {
+		t.Fatalf("wrote %d bytes past the total cap", buf.Len())
 	}
 }

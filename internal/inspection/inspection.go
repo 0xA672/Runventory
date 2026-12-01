@@ -2,6 +2,10 @@
 package inspection
 
 import (
+	"bufio"
+	"bytes"
+	"errors"
+	"io"
 	"regexp"
 	"strings"
 )
@@ -53,6 +57,10 @@ type FilterResult struct {
 	Matches    []Match
 	// CapApplied reports that matches were omitted by MaxMatches.
 	CapApplied bool
+	// TruncatedLines counts lines that exceeded the streaming line limit and
+	// were matched on a prefix only. Zero for in-memory filtering, which has no
+	// such limit.
+	TruncatedLines int
 }
 
 // Filter finds lines matching opt.Pattern. Without a pattern every line is
@@ -127,28 +135,313 @@ var patterns = []pattern{
 
 // ExtractErrors returns heuristic error indicators with their line numbers and
 // applies a cap so a pathological log cannot dominate a report.
+//
+// It is the in-memory form of StreamErrors and exists for callers that already
+// hold the content; report building streams instead.
 func ExtractErrors(content []byte, max int) []Finding {
-	lines := SplitLines(content)
+	out, err := StreamErrors(bytes.NewReader(content), max, DefaultMaxLineBytes)
+	if err != nil {
+		return nil
+	}
+	return out
+}
+
+// DefaultMaxLineBytes bounds how much of a single line is held in memory while
+// streaming. CI logs routinely contain very long lines (minified bundles,
+// `set -x` dumps); such a line is treated as one truncated line instead of
+// aborting the scan or buffering it whole.
+const DefaultMaxLineBytes = 1 << 20
+
+// lineScanner yields lines without buffering a whole file, truncating any line
+// longer than max.
+type lineScanner struct {
+	br  *bufio.Reader
+	max int
+	buf []byte
+}
+
+func newLineScanner(r io.Reader, maxLine int) *lineScanner {
+	if maxLine <= 0 {
+		maxLine = DefaultMaxLineBytes
+	}
+	return &lineScanner{br: bufio.NewReaderSize(r, 64*1024), max: maxLine}
+}
+
+// next returns the next line without its trailing newline, whether it was
+// truncated, and io.EOF when the input is exhausted.
+func (s *lineScanner) next() (string, bool, error) {
+	s.buf = s.buf[:0]
+	truncated := false
+	sawBytes := false
+	for {
+		chunk, err := s.br.ReadSlice('\n')
+		if len(chunk) > 0 {
+			sawBytes = true
+			room := s.max - len(s.buf)
+			if room < 0 {
+				room = 0
+			}
+			if len(chunk) > room {
+				s.buf = append(s.buf, chunk[:room]...)
+				truncated = true
+			} else {
+				s.buf = append(s.buf, chunk...)
+			}
+		}
+		switch {
+		case err == nil:
+			return strings.TrimSuffix(string(s.buf), "\n"), truncated, nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		case errors.Is(err, io.EOF):
+			if !sawBytes {
+				return "", false, io.EOF
+			}
+			return string(s.buf), truncated, nil
+		default:
+			return "", false, err
+		}
+	}
+}
+
+// lineRing keeps the last size lines in constant space.
+type lineRing struct {
+	buf  []Line
+	next int
+	n    int
+}
+
+func (r *lineRing) reset(size int) {
+	r.buf = make([]Line, size)
+	r.next = 0
+	r.n = 0
+}
+
+func (r *lineRing) push(l Line) {
+	if len(r.buf) == 0 {
+		return
+	}
+	r.buf[r.next] = l
+	r.next = (r.next + 1) % len(r.buf)
+	if r.n < len(r.buf) {
+		r.n++
+	}
+}
+
+// snapshot returns the buffered lines oldest first.
+func (r *lineRing) snapshot() []Line {
+	if r.n == 0 {
+		return nil
+	}
+	out := make([]Line, 0, r.n)
+	start := (r.next - r.n + len(r.buf)) % len(r.buf)
+	for i := 0; i < r.n; i++ {
+		out = append(out, r.buf[(start+i)%len(r.buf)])
+	}
+	return out
+}
+
+type openMatch struct {
+	idx       int
+	remaining int
+}
+
+// StreamFilter scans r line by line and returns the result Filter produces for
+// the same content, while holding only the context window in memory. This is
+// what keeps inspection independent of log size.
+//
+// Patterns are matched per line, which is also how output is reported
+// (`job:line:`), so a pattern relying on embedded newlines will not match.
+func StreamFilter(r io.Reader, opt FilterOptions, maxLine int) (FilterResult, error) {
+	var res FilterResult
+	ctx := opt.Context
+	if ctx < 0 {
+		ctx = 0
+	}
+	sc := newLineScanner(r, maxLine)
+	var (
+		ring lineRing
+		open []openMatch
+	)
+	ring.reset(ctx)
+
+	for {
+		text, truncated, err := sc.next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return res, err
+		}
+		res.TotalLines++
+		if truncated {
+			res.TruncatedLines++
+		}
+		ln := Line{Number: res.TotalLines, Text: text}
+
+		// Deliver this line to matches still collecting after-context.
+		for i := range open {
+			if open[i].remaining == 0 {
+				continue
+			}
+			res.Matches[open[i].idx].After = append(res.Matches[open[i].idx].After, ln)
+			open[i].remaining--
+		}
+
+		if opt.Pattern == nil || opt.Pattern.MatchString(text) {
+			res.MatchCount++
+			if opt.MaxMatches > 0 && len(res.Matches) >= opt.MaxMatches {
+				res.CapApplied = true
+			} else {
+				res.Matches = append(res.Matches, Match{
+					Line:   ln.Number,
+					Text:   ln.Text,
+					Before: ring.snapshot(),
+				})
+				if ctx > 0 {
+					open = append(open, openMatch{idx: len(res.Matches) - 1, remaining: ctx})
+				}
+			}
+		}
+		ring.push(ln)
+	}
+	return res, nil
+}
+
+// StreamErrors is the streaming form of error extraction: one pass, bounded
+// memory, same findings as ExtractErrors.
+func StreamErrors(r io.Reader, max, maxLine int) ([]Finding, error) {
 	if max <= 0 {
 		max = 200
 	}
+	sc := newLineScanner(r, maxLine)
 	var out []Finding
-	for _, ln := range lines {
+	line := 0
+	for {
+		text, _, err := sc.next()
+		if errors.Is(err, io.EOF) {
+			return out, nil
+		}
+		if err != nil {
+			return out, err
+		}
+		line++
 		for _, p := range patterns {
-			if !p.re.MatchString(ln.Text) {
+			if !p.re.MatchString(text) {
 				continue
 			}
-			text := strings.TrimSpace(ln.Text)
+			trimmed := strings.TrimSpace(text)
 			// Collapse consecutive identical findings (common in retry loops).
-			if len(out) > 0 && out[len(out)-1].Text == text {
+			if len(out) > 0 && out[len(out)-1].Text == trimmed {
 				break
 			}
-			out = append(out, Finding{Kind: p.kind, Line: ln.Number, Text: text})
+			out = append(out, Finding{Kind: p.kind, Line: line, Text: trimmed})
 			break
 		}
 		if len(out) >= max {
-			break
+			return out, nil
 		}
 	}
-	return out
+}
+
+// tailChunk is the unit of backward reading in TailLines.
+const tailChunk = 64 << 10
+
+// TailLines returns the last n lines of r. Reads go backward from the end in
+// bounded chunks, so cost is proportional to the tail rather than to the log.
+//
+// Line numbers are relative to the returned window; callers that need absolute
+// positions must count from the start.
+func TailLines(r io.ReadSeeker, n, maxLine int) ([]Line, error) {
+	if n <= 0 {
+		return nil, nil
+	}
+	if maxLine <= 0 {
+		maxLine = DefaultMaxLineBytes
+	}
+	size, err := r.Seek(0, io.SeekEnd)
+	if err != nil {
+		return nil, err
+	}
+	if size <= 0 {
+		return nil, nil
+	}
+
+	var (
+		collected []string // newest first
+		remainder string   // start of the chunk range, completed by the next read
+		pos       = size
+	)
+	buf := make([]byte, tailChunk)
+	for pos > 0 && len(collected) < n {
+		readSize := int64(len(buf))
+		if readSize > pos {
+			readSize = pos
+		}
+		pos -= readSize
+		chunk := buf[:readSize]
+		if _, err := r.Seek(pos, io.SeekStart); err != nil {
+			return nil, err
+		}
+		if _, err := io.ReadFull(r, chunk); err != nil {
+			return nil, err
+		}
+
+		parts := strings.Split(string(chunk)+remainder, "\n")
+		// A trailing empty element means the range ended on a newline, not that
+		// there is an empty last line.
+		if len(parts) > 0 && parts[len(parts)-1] == "" {
+			parts = parts[:len(parts)-1]
+		}
+		if pos > 0 {
+			remainder = parts[0]
+			if len(remainder) > maxLine {
+				// One line spans more than the line limit: the backward path
+				// would have to hold it whole, so scan forward instead.
+				if _, err := r.Seek(0, io.SeekStart); err != nil {
+					return nil, err
+				}
+				return tailByScan(r, n, maxLine)
+			}
+			parts = parts[1:]
+		} else {
+			remainder = ""
+		}
+		for i := len(parts) - 1; i >= 0 && len(collected) < n; i-- {
+			collected = append(collected, truncateLine(parts[i], maxLine))
+		}
+	}
+
+	out := make([]Line, len(collected))
+	for i := range collected {
+		out[len(collected)-1-i] = Line{Number: len(collected) - i, Text: collected[i]}
+	}
+	return out, nil
+}
+
+// tailByScan is the fallback for logs whose lines exceed the line limit.
+func tailByScan(r io.Reader, n, maxLine int) ([]Line, error) {
+	sc := newLineScanner(r, maxLine)
+	var ring lineRing
+	ring.reset(n)
+	line := 0
+	for {
+		text, _, err := sc.next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		line++
+		ring.push(Line{Number: line, Text: text})
+	}
+	return ring.snapshot(), nil
+}
+
+func truncateLine(s string, max int) string {
+	if len(s) > max {
+		return s[:max]
+	}
+	return s
 }

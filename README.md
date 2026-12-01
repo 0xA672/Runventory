@@ -260,8 +260,13 @@ Default location: the OS user cache directory (`%LocalAppData%\rnv` on Windows,
 - Negative results (missing/failed logs) are not cached, so they are retried next time.
 - Cache files are `0600` and directories `0700`, matching the sensitivity of CI logs.
 - `rnv cache info` prints location, run count, file count and size.
-- `rnv cache clear` removes only `<cache>/v1`, and refuses to run when the cache
+- `rnv cache clear` removes only `<cache>/v2`, and refuses to run when the cache
   directory is a filesystem root or contains the working directory.
+- Path components are case-folded and restricted to `[a-z0-9._-]`, so a
+  user-supplied `--repo Owner/Repo` finds the entries written under the API's
+  canonical casing, and no name can become a Windows device name (`NUL`, `CON`,
+  `COM1`, …). Bumping the layout version invalidates entries written by an older
+  layout.
 
 ---
 
@@ -273,8 +278,10 @@ Default location: the OS user cache directory (`%LocalAppData%\rnv` on Windows,
 - Directory replacement is atomic at the rename boundary but not crash-atomic: a power
   loss can leave a staging directory (swept later) and, on Windows, a brief window where
   the target is absent. Directory fsync is best effort and unsupported on Windows.
-- `--grep` and findings extraction load the selected log for inspection; only retrieval
-  and export are fully streaming.
+- `--grep`, findings extraction and `job`'s log tail stream: they read the selected log
+  incrementally and hold only the context window, so their memory does not grow with log
+  size. A single line longer than 1 MiB is matched on its prefix and reported; patterns
+  match within one line, which is also how matches are reported (`job:line:`).
 
 ---
 
@@ -289,6 +296,7 @@ Default location: the OS user cache directory (`%LocalAppData%\rnv` on Windows,
 | 4 | run or logs unavailable |
 | 5 | network or API failure (including rate limits) |
 | 6 | incomplete retrieval |
+| 130 | interrupted by SIGINT (Ctrl-C), following the Unix 128+signal convention |
 
 A successfully retrieved failed CI run exits `0`. Use `--check` to exit `1` when the CI
 conclusion is unsuccessful. Retrieval incompleteness (6) is reported ahead of `--check`.

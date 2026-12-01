@@ -54,6 +54,10 @@ type Options struct {
 
 	Concurrency int
 	MaxLogBytes int64
+
+	// seen records the flags given explicitly, so per-command validation can
+	// tell "not specified" from "specified with a zero value".
+	seen map[string]bool
 }
 
 var boolFlags = map[string]bool{
@@ -135,6 +139,7 @@ func ParseArgs(args []string) (Options, error) {
 				if err := setBool(&opt, name, b); err != nil {
 					return opt, err
 				}
+				opt.mark(name)
 			case valueFlags[name]:
 				if !hasVal {
 					if i+1 >= len(args) {
@@ -146,6 +151,7 @@ func ParseArgs(args []string) (Options, error) {
 				if err := setValue(&opt, name, val); err != nil {
 					return opt, err
 				}
+				opt.mark(name)
 			default:
 				return opt, fmt.Errorf("unknown flag --%s", name)
 			}
@@ -161,8 +167,10 @@ func ParseArgs(args []string) (Options, error) {
 				}
 				i++
 				opt.Out = args[i]
+				opt.mark("out")
 			case strings.HasPrefix(a, "-o="):
 				opt.Out = strings.TrimPrefix(a, "-o=")
+				opt.mark("out")
 			default:
 				return opt, fmt.Errorf("unknown flag %s", a)
 			}
@@ -178,6 +186,56 @@ func ParseArgs(args []string) (Options, error) {
 		return opt, err
 	}
 	return opt, nil
+}
+
+// mark records that a flag was given explicitly.
+func (o *Options) mark(name string) {
+	if name == "output" {
+		name = "out" // alias for --out
+	}
+	if o.seen == nil {
+		o.seen = map[string]bool{}
+	}
+	o.seen[name] = true
+}
+
+// commandOnlyFlags maps each command-specific flag to the commands that honour
+// it; every other flag is global. Silently ignoring a flag the command cannot
+// use turns a misused invocation into a successful exit, which is exactly what
+// script authors cannot afford.
+var commandOnlyFlags = []struct {
+	name    string
+	applies []string
+}{
+	{"grep", []string{"logs"}},
+	{"context", []string{"logs"}},
+	{"limit", []string{"logs"}},
+	{"stdout", []string{"logs"}},
+	{"out", []string{"export"}},
+	{"force", []string{"export"}},
+	{"no-logs", []string{"show", "jobs"}},
+}
+
+// validateFlags rejects command-specific flags given to a command that cannot
+// act on them.
+func (o *Options) validateFlags() error {
+	for _, f := range commandOnlyFlags {
+		if !o.seen[f.name] {
+			continue
+		}
+		applies := false
+		for _, cmd := range f.applies {
+			if cmd == o.Command {
+				applies = true
+				break
+			}
+		}
+		if !applies {
+			return fmt.Errorf("--%s does not apply to %q; it applies to: %s",
+				f.name, o.Command, strings.Join(f.applies, ", "))
+		}
+	}
+	return nil
 }
 
 func setBool(opt *Options, name string, v bool) error {
@@ -375,6 +433,9 @@ func (o *Options) normalize() error {
 	if o.Plain {
 		o.NoColor = true
 	}
+	if err := o.validateFlags(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -403,20 +464,33 @@ Selection:
 
 Inspection:
   --job <name|id>        Restrict to one job
-  --grep <pattern>       Search log contents (RE2 syntax)
+  --grep <pattern>       Search log contents line by line (RE2 syntax)
   --context <n>          Lines of context around --grep matches
-  --limit <n>            Cap printed lines (truncation is reported)
+  --limit <n>            Cap printed lines, 0 meaning no cap (truncation is reported)
 
 Output:
   --format text|json|llm Output format for show, jobs and export summaries
   --no-color, --plain    Disable color
-  --stdout               Print logs to stdout (default for logs)
-  --no-logs              Fetch metadata only
+  --stdout               Print logs to stdout (the default for logs)
+  --no-logs              Fetch metadata only (show, jobs)
   --check                Exit non-zero when the CI conclusion is unsuccessful
+  --verbose              Log retrieval and cache decisions to stderr
 
 Export:
   -o, --out <path>       Target directory (default: ci-report) or .log file
   --force                Replace an existing export target
+
+Network:
+  --timeout <duration>   Per-request and overall deadline, e.g. 90s or 10m
+                         (default 120s; raise it for slow log downloads)
+  --concurrency <n>      Parallel log downloads, 1-8 (default 4)
+  --max-log-bytes <n>    Cap on one log, both downloaded and extracted
+                         (default 268435456, i.e. 256 MiB)
+  --base-url <url>       GitHub API base URL (default https://api.github.com)
+  --token <token>        GitHub token (prefer GH_TOKEN or GITHUB_TOKEN)
+  --cache-dir <path>     Cache directory override
+
+Flags that only apply to one command are rejected elsewhere rather than ignored.
 
 Environment:
   GH_TOKEN, GITHUB_TOKEN   GitHub token (gh auth token is used as a fallback)
@@ -426,5 +500,6 @@ Environment:
 Exit codes:
   0 success   1 operational failure   2 invalid arguments   3 authentication
   4 run or logs unavailable            5 network or API       6 incomplete retrieval
+  130 interrupted (Ctrl-C)
 `
 }

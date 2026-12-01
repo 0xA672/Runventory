@@ -46,18 +46,13 @@ func (a *App) printJobLogs(opt Options, results []retrieval.JobResult) {
 			a.errorf("rnv: %s: log %s — %s", res.Job.Name, res.State, res.Reason)
 			continue
 		}
-		data, err := os.ReadFile(res.Path)
-		if err != nil {
-			a.errorf("rnv: cannot read log for %s: %v", res.Job.Name, err)
-			continue
-		}
 		if multiple {
 			fmt.Fprintf(a.Stdout, "===== job: %s (%s) =====\n", res.Job.Name, res.Job.Conclusion)
 		}
 		if opt.GrepRe != nil {
-			a.printMatches(opt, res, data)
+			a.printMatches(opt, res)
 		} else {
-			a.printRawLog(opt, res, data)
+			a.printRawLog(opt, res)
 		}
 		if multiple {
 			fmt.Fprintln(a.Stdout)
@@ -65,32 +60,103 @@ func (a *App) printJobLogs(opt Options, results []retrieval.JobResult) {
 	}
 }
 
-// printRawLog writes log bytes unmodified unless a line limit is requested.
-func (a *App) printRawLog(opt Options, res retrieval.JobResult, data []byte) {
+// openLog opens a retrieved job log for streaming inspection.
+func (a *App) openLog(res retrieval.JobResult) (*os.File, bool) {
+	f, err := os.Open(res.Path)
+	if err != nil {
+		a.errorf("rnv: cannot read log for %s: %v", res.Job.Name, err)
+		return nil, false
+	}
+	return f, true
+}
+
+// reportLongLines warns once when matching had to truncate over-long lines.
+func (a *App) reportLongLines(res retrieval.JobResult, n int) {
+	if n > 0 {
+		a.errorf("rnv: %s: %d line(s) longer than %d bytes were matched on a prefix only",
+			res.Job.Name, n, inspection.DefaultMaxLineBytes)
+	}
+}
+
+// printRawLog streams log bytes unmodified unless a line limit is requested.
+func (a *App) printRawLog(opt Options, res retrieval.JobResult) {
+	f, ok := a.openLog(res)
+	if !ok {
+		return
+	}
+	defer f.Close()
+
 	if opt.Limit > 0 {
-		lines := inspection.SplitLines(data)
-		if len(lines) > opt.Limit {
-			for _, ln := range lines[:opt.Limit] {
-				fmt.Fprintln(a.Stdout, ln.Text)
+		// Counting the lines means scanning the file; keeping only the first
+		// opt.Limit matches keeps the scan itself bounded.
+		fr, err := inspection.StreamFilter(f, inspection.FilterOptions{MaxMatches: opt.Limit},
+			inspection.DefaultMaxLineBytes)
+		if err != nil {
+			a.errorf("rnv: cannot read log for %s: %v", res.Job.Name, err)
+			return
+		}
+		a.reportLongLines(res, fr.TruncatedLines)
+		if fr.MatchCount > opt.Limit {
+			for _, m := range fr.Matches {
+				fmt.Fprintln(a.Stdout, m.Text)
 			}
 			a.errorf("rnv: truncated %s: showing first %d of %d lines (full log: %s)",
-				res.Job.Name, opt.Limit, len(lines), res.Path)
+				res.Job.Name, opt.Limit, fr.MatchCount, res.Path)
+			return
+		}
+		// Under the limit: rewind and emit the log unchanged.
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			a.errorf("rnv: cannot read log for %s: %v", res.Job.Name, err)
 			return
 		}
 	}
-	a.Stdout.Write(data)
-	if len(data) > 0 && data[len(data)-1] != '\n' {
+
+	tail := &lastByteWriter{w: a.Stdout}
+	if _, err := io.Copy(tail, f); err != nil {
+		a.errorf("rnv: cannot read log for %s: %v", res.Job.Name, err)
+		return
+	}
+	if tail.n > 0 && tail.last != '\n' {
 		fmt.Fprintln(a.Stdout)
 	}
 }
 
-func (a *App) printMatches(opt Options, res retrieval.JobResult, data []byte) {
-	lines := inspection.SplitLines(data)
-	fr := inspection.Filter(lines, inspection.FilterOptions{
-		Pattern:    opt.GrepRe,
-		Context:    opt.ContextLines,
-		MaxMatches: 0,
-	})
+// lastByteWriter records the final byte written so a log can be terminated with
+// a newline without holding it in memory.
+type lastByteWriter struct {
+	w    io.Writer
+	n    int64
+	last byte
+}
+
+func (l *lastByteWriter) Write(p []byte) (int, error) {
+	n, err := l.w.Write(p)
+	if n > 0 {
+		l.last = p[n-1]
+		l.n += int64(n)
+	}
+	return n, err
+}
+
+func (a *App) printMatches(opt Options, res retrieval.JobResult) {
+	f, ok := a.openLog(res)
+	if !ok {
+		return
+	}
+	defer f.Close()
+
+	fr, err := inspection.StreamFilter(f, inspection.FilterOptions{
+		Pattern: opt.GrepRe,
+		Context: opt.ContextLines,
+		// No match past the line limit can be printed: each costs at least one
+		// rendered line, and context only pushes output further past it.
+		MaxMatches: opt.Limit,
+	}, inspection.DefaultMaxLineBytes)
+	if err != nil {
+		a.errorf("rnv: cannot read log for %s: %v", res.Job.Name, err)
+		return
+	}
+	a.reportLongLines(res, fr.TruncatedLines)
 	if fr.MatchCount == 0 {
 		a.errorf("rnv: no matches for %q in %s", opt.Grep, res.Job.Name)
 		return
@@ -116,7 +182,9 @@ func (a *App) printMatches(opt Options, res retrieval.JobResult, data []byte) {
 			printed++
 		}
 	}
-	if truncated {
+	// CapApplied means matches were dropped from the result set above; the loop
+	// otherwise only notices truncation when one more match was available.
+	if truncated || fr.CapApplied {
 		a.errorf("rnv: truncated %s: stopped after %d lines (%d matches); full log: %s",
 			res.Job.Name, printed, fr.MatchCount, res.Path)
 	}

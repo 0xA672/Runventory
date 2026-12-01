@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/0xA672/rnv/internal/discovery"
 	"github.com/0xA672/rnv/internal/github"
 )
 
@@ -394,6 +395,13 @@ func TestUsageErrors(t *testing.T) {
 		{"--context", "-1"},
 		{"cache", "bogus"},
 		{"logs", "unexpected"},
+		// Command-specific flags given to a command that cannot use them.
+		{"jobs", "--grep", "error"},
+		{"show", "--limit", "2"},
+		{"export", "--stdout"},
+		{"export", "--no-logs"},
+		{"logs", "--out", "x"},
+		{"cache", "--force"},
 	}
 	for _, args := range cases {
 		code, _, errOut := e.run(args...)
@@ -547,6 +555,45 @@ func TestTruncationIsReported(t *testing.T) {
 	}
 }
 
+// --limit 0 means "no cap", not "print nothing".
+func TestLimitZeroMeansNoCap(t *testing.T) {
+	e := newTestEnv(t)
+	code, out, errOut := e.run("logs", "--job", "test-windows", "--limit", "0")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	if strings.Contains(errOut, "truncated") {
+		t.Fatalf("--limit 0 must not truncate: %s", errOut)
+	}
+	if strings.TrimSpace(out) == "" {
+		t.Fatal("--limit 0 printed nothing")
+	}
+}
+
+// A value flag consumes the next argument even when it looks like a flag, so a
+// pattern such as "-error" works. A parser refactor must not break this.
+func TestGrepValueMayLookLikeAFlag(t *testing.T) {
+	opt, err := ParseArgs([]string{"logs", "--grep", "-error"})
+	if err != nil {
+		t.Fatalf("--grep -error rejected: %v", err)
+	}
+	if opt.Grep != "-error" {
+		t.Fatalf("grep = %q, want %q", opt.Grep, "-error")
+	}
+}
+
+// A command-specific flag must name where it does apply, otherwise the user is
+// left guessing which command they meant.
+func TestCommandFlagErrorExplainsScope(t *testing.T) {
+	_, err := ParseArgs([]string{"jobs", "--grep", "error"})
+	if err == nil {
+		t.Fatal("expected --grep on jobs to be rejected")
+	}
+	if !strings.Contains(err.Error(), "logs") {
+		t.Fatalf("err = %v, want it to name the command that applies", err)
+	}
+}
+
 func TestPlainFlagDisablesColor(t *testing.T) {
 	e := newTestEnv(t)
 	code, out, _ := e.run("--plain")
@@ -568,5 +615,58 @@ func TestExportRefusesDangerousTarget(t *testing.T) {
 		if !strings.Contains(errOut, "refusing") {
 			t.Fatalf("target %q: stderr = %s", target, errOut)
 		}
+	}
+}
+
+// --timeout must be able to raise the per-request timeout, not only lower it:
+// the tool's own hint recommends it as the remedy for slow downloads.
+func TestTimeoutRaisesRequestTimeout(t *testing.T) {
+	a := New(io.Discard, io.Discard)
+	c := a.newClient(Options{Timeout: 5 * time.Minute}, github.Credentials{})
+	if c.HTTP.Timeout != 5*time.Minute {
+		t.Fatalf("request timeout = %v, want 5m0s", c.HTTP.Timeout)
+	}
+}
+
+func TestTimeoutDefaultsToTwoMinutes(t *testing.T) {
+	opt, err := ParseArgs(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := New(io.Discard, io.Discard)
+	c := a.newClient(opt, github.Credentials{})
+	if c.HTTP.Timeout != 120*time.Second {
+		t.Fatalf("request timeout = %v, want 2m0s", c.HTTP.Timeout)
+	}
+}
+
+// Cancellation must be distinguishable from a network failure so scripts can
+// tell a user interrupt from a real error.
+func TestExitCodeForInterrupt(t *testing.T) {
+	if got := exitCodeFor(context.Canceled); got != ExitInterrupted {
+		t.Fatalf("cancel exit = %d, want %d", got, ExitInterrupted)
+	}
+	if got := exitCodeFor(errors.Join(context.Canceled)); got != ExitInterrupted {
+		t.Fatalf("wrapped cancel exit = %d, want %d", got, ExitInterrupted)
+	}
+	if got := exitCodeFor(context.DeadlineExceeded); got != ExitNetwork {
+		t.Fatalf("deadline exit = %d, want %d", got, ExitNetwork)
+	}
+}
+
+// Ambiguity is an environmental condition, not a bad invocation: the run
+// exists, it just cannot be singled out.
+func TestExitCodeForAmbiguousSelection(t *testing.T) {
+	if got := exitCodeFor(discovery.ErrAmbiguousRun); got != ExitUnavailable {
+		t.Fatalf("ambiguous run exit = %d, want %d", got, ExitUnavailable)
+	}
+	if got := exitCodeFor(errors.Join(discovery.ErrAmbiguousRun)); got != ExitUnavailable {
+		t.Fatalf("wrapped ambiguous exit = %d, want %d", got, ExitUnavailable)
+	}
+	if got := exitCodeFor(discovery.ErrNoMatchingRun); got != ExitUnavailable {
+		t.Fatalf("no-match exit = %d, want %d", got, ExitUnavailable)
+	}
+	if got := exitCodeFor(discovery.ErrAmbiguousRepo); got != ExitUsage {
+		t.Fatalf("ambiguous repo exit = %d, want %d", got, ExitUsage)
 	}
 }

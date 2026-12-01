@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/runventory/rnv/internal/fsutil"
-	"github.com/runventory/rnv/internal/github"
+	"github.com/0xA672/rnv/internal/fsutil"
+	"github.com/0xA672/rnv/internal/github"
 )
 
 // Version is part of the on-disk layout. Bumping it invalidates old entries.

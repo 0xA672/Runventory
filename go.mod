@@ -1,3 +1,3 @@
-module github.com/runventory/rnv
+module github.com/0xA672/rnv
 
 go 1.22

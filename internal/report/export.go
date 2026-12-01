@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/runventory/rnv/internal/fsutil"
+	"github.com/0xA672/rnv/internal/fsutil"
 )
 
 // ErrExportExists means the export target already exists and Force was not set.

@@ -7,7 +7,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/runventory/rnv/internal/cli"
+	"github.com/0xA672/rnv/internal/cli"
 )
 
 func main() {

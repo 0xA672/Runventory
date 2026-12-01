@@ -12,9 +12,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/runventory/rnv/internal/archive"
-	"github.com/runventory/rnv/internal/cache"
-	"github.com/runventory/rnv/internal/github"
+	"github.com/0xA672/rnv/internal/archive"
+	"github.com/0xA672/rnv/internal/cache"
+	"github.com/0xA672/rnv/internal/github"
 )
 
 // State is the retrieval outcome for one job or for a whole report. It is

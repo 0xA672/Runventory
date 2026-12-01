@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/runventory/rnv/internal/cache"
-	"github.com/runventory/rnv/internal/github"
+	"github.com/0xA672/rnv/internal/cache"
+	"github.com/0xA672/rnv/internal/github"
 )
 
 func makeZip(t *testing.T, entries map[string]string) []byte {

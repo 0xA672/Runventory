@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/runventory/rnv/internal/github"
+	"github.com/0xA672/rnv/internal/github"
 )
 
 func run(id int64, sha, branch, event, workflow, conclusion string, created time.Time) github.Run {

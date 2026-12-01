@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/runventory/rnv/internal/github"
+	"github.com/0xA672/rnv/internal/github"
 )
 
 // Request describes what to resolve, from flags and the working directory.

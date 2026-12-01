@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/runventory/rnv/internal/github"
+	"github.com/0xA672/rnv/internal/github"
 )
 
 // ErrNoMatchingRun means no run satisfies the requested filters.

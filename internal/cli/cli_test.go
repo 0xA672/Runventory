@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/runventory/rnv/internal/github"
+	"github.com/0xA672/rnv/internal/github"
 )
 
 // ghServer is a fake GitHub Actions API.

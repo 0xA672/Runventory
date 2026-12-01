@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/runventory/rnv/internal/github"
+	"github.com/0xA672/rnv/internal/github"
 )
 
 func testRepo() github.Repo { return github.Repo{Owner: "owner", Name: "repo"} }

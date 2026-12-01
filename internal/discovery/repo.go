@@ -10,7 +10,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/runventory/rnv/internal/github"
+	"github.com/0xA672/rnv/internal/github"
 )
 
 // ParseRemote parses a Git remote URL into a GitHub repository. It accepts

@@ -7,12 +7,12 @@ import (
 	"os"
 	"strings"
 
-	"github.com/runventory/rnv/internal/cache"
-	"github.com/runventory/rnv/internal/discovery"
-	"github.com/runventory/rnv/internal/github"
-	"github.com/runventory/rnv/internal/inspection"
-	"github.com/runventory/rnv/internal/report"
-	"github.com/runventory/rnv/internal/retrieval"
+	"github.com/0xA672/rnv/internal/cache"
+	"github.com/0xA672/rnv/internal/discovery"
+	"github.com/0xA672/rnv/internal/github"
+	"github.com/0xA672/rnv/internal/inspection"
+	"github.com/0xA672/rnv/internal/report"
+	"github.com/0xA672/rnv/internal/retrieval"
 )
 
 // cmdShow inspects the selected run and prints a summary.

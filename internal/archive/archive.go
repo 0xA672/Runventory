@@ -75,6 +75,19 @@ func SafeEntryName(name string) error {
 	return nil
 }
 
+// isDirEntry reports whether an archive entry names a directory. It checks the
+// name first, which is always present and needs no allocation, before falling
+// back to the decoded mode. Zip writers mark directories with a trailing
+// separator.
+func isDirEntry(f *zip.File) bool {
+	if name := f.Name; name != "" {
+		if last := name[len(name)-1]; last == '/' || last == '\\' {
+			return true
+		}
+	}
+	return f.Mode()&fs.ModeDir != 0
+}
+
 func validateEntry(f *zip.File, lim Limits, total int64) error {
 	if err := SafeEntryName(f.Name); err != nil {
 		return fmt.Errorf("unsafe archive entry: %w", err)
@@ -106,7 +119,7 @@ func ReadZip(path string, lim Limits) ([]File, error) {
 		total int64
 	)
 	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
+		if isDirEntry(f) {
 			continue
 		}
 		if err := validateEntry(f, lim, total); err != nil {
@@ -144,12 +157,20 @@ var (
 // a cap violation can never leak more than the cap itself into dst. This makes
 // the bound structural rather than a property of the checks that follow the
 // copy (and independent of how the zip reader treats declared sizes).
+//
+// Entry content and the newline that separates two entries are accounted
+// separately: a separator belongs to the archive, not to the entry that follows
+// it, so two entries that each exactly fill MaxFileBytes are still joinable and
+// Stats.Bytes reports entry content only.
 type capWriter struct {
 	w          io.Writer
 	fileLeft   int64
 	totalLeft  int64
 	entryBytes int64
-	err        error
+	// sepLeft is the archive-wide budget for separators. It is bounded so the
+	// total written into dst can never exceed MaxTotalBytes + MaxEntries.
+	sepLeft int64
+	err     error
 }
 
 // beginEntry starts a new entry: the per-file budget is restored, the total
@@ -157,6 +178,21 @@ type capWriter struct {
 func (c *capWriter) beginEntry(fileCap int64) {
 	c.fileLeft = fileCap
 	c.entryBytes = 0
+}
+
+// writeSeparator writes one entry-separator newline, charged to the archive's
+// separator budget rather than to the entry being started.
+func (c *capWriter) writeSeparator(p []byte) error {
+	if c.err != nil {
+		return c.err
+	}
+	if int64(len(p)) > c.sepLeft {
+		c.err = errTotalCap
+		return c.err
+	}
+	m, err := c.w.Write(p)
+	c.sepLeft -= int64(m)
+	return err
 }
 
 func (c *capWriter) Write(p []byte) (int, error) {
@@ -226,12 +262,18 @@ func ExtractTo(dst io.Writer, path string, lim Limits) (Stats, error) {
 	sink := &capWriter{
 		w:         &lastByteWriter{w: dst, last: &last},
 		totalLeft: lim.MaxTotalBytes,
+		// One separator per entry boundary; bounding it keeps the total
+		// written into dst within MaxTotalBytes + MaxEntries.
+		sepLeft: int64(lim.MaxEntries) + 1,
 	}
 	// One buffer for every entry: otherwise io.Copy allocates 32 KiB per entry.
 	buf := make([]byte, 32*1024)
 
 	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
+		// A directory entry (or one whose trailing separator marks it as such)
+		// is not content: skipping it before any allocation keeps a hostile
+		// archive full of directory entries from costing a FileInfo per entry.
+		if isDirEntry(f) {
 			continue
 		}
 		if err := validateEntry(f, lim, stats.Bytes); err != nil {
@@ -243,7 +285,7 @@ func ExtractTo(dst io.Writer, path string, lim Limits) (Stats, error) {
 		// Join on content actually written: an empty leading entry contributes
 		// no boundary of its own, so it must not inject a newline either.
 		if stats.Bytes > 0 && last != '\n' {
-			if _, err := sink.Write(newline); err != nil {
+			if err := sink.writeSeparator(newline); err != nil {
 				return stats, capError(err, f.Name, lim)
 			}
 		}

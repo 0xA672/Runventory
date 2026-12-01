@@ -214,9 +214,14 @@ func fetchOne(ctx context.Context, c *github.Client, store *cache.Store, repo gi
 	defer os.Remove(downloadPath)
 
 	maxBytes := opt.maxLogBytes()
+	var magicN int
 	// Bound the compressed payload first; extracted size is bounded again
 	// while streaming, so a small archive cannot expand past the cap.
-	written, copyErr := io.Copy(download, io.LimitReader(body, maxBytes+1))
+	// The first bytes decide whether the payload is a ZIP archive, so they are
+	// kept while streaming rather than re-read from the temporary file later.
+	var magic [zipMagicLen]byte
+	head := &magicCapturingWriter{w: download, head: magic[:], n: &magicN}
+	written, copyErr := io.CopyBuffer(head, io.LimitReader(body, maxBytes+1), make([]byte, 64*1024))
 	closeErr := download.Close()
 	if copyErr != nil {
 		jr.State = Failed
@@ -237,7 +242,8 @@ func fetchOne(ctx context.Context, c *github.Client, store *cache.Store, repo gi
 		return jr
 	}
 
-	stats, fromArchive, streamErr := streamToCache(downloadPath, store, repo, run, attempt, job, opt.limits(), maxBytes)
+	isZip := isZipMagic(magic[:], magicN)
+	stats, fromArchive, streamErr := streamToCache(downloadPath, isZip, store, repo, run, attempt, job, opt.limits(), maxBytes)
 	if streamErr != nil {
 		jr.State = Failed
 		jr.Reason = streamErr.Error()
@@ -283,41 +289,52 @@ type streamStats struct {
 	limited bool
 }
 
+// zipMagicLen is how many bytes identify a ZIP payload.
+const zipMagicLen = 4
+
+// isZipMagic reports whether a payload prefix is a ZIP local-file, empty-archive
+// or spanned marker.
+func isZipMagic(head []byte, n int) bool {
+	if n < zipMagicLen || len(head) < zipMagicLen {
+		return false
+	}
+	return head[0] == 'P' && head[1] == 'K' &&
+		((head[2] == 0x03 && head[3] == 0x04) ||
+			(head[2] == 0x05 && head[3] == 0x06) ||
+			(head[2] == 0x07 && head[3] == 0x08))
+}
+
+// magicCapturingWriter copies the first len(head) bytes it sees into head,
+// which lets the download classify itself while it streams.
+type magicCapturingWriter struct {
+	w    io.Writer
+	head []byte
+	n    *int
+}
+
+func (m *magicCapturingWriter) Write(p []byte) (int, error) {
+	if *m.n < len(m.head) {
+		copied := copy(m.head[*m.n:], p)
+		*m.n += copied
+	}
+	return m.w.Write(p)
+}
+
 // streamToCache writes the log content to its final cache path in a single
 // streaming pass, counting bytes and lines and enforcing maxBytes on the
 // extracted content rather than on the compressed payload.
-func streamToCache(src string, store *cache.Store, repo github.Repo, run github.Run, attempt int, job github.Job, lim archive.Limits, maxBytes int64) (streamStats, bool, error) {
+//
+// isZip is decided by the caller from the download's first bytes, so the
+// common plain-log case opens the temporary file exactly once.
+func streamToCache(src string, isZip bool, store *cache.Store, repo github.Repo, run github.Run, attempt int, job github.Job, lim archive.Limits, maxBytes int64) (streamStats, bool, error) {
 	var stats streamStats
-
-	srcFile, err := os.Open(src)
-	if err != nil {
-		return stats, false, err
-	}
-	magic := make([]byte, 4)
-	n, readErr := io.ReadFull(srcFile, magic)
-	isZip := n == 4 && magic[0] == 'P' && magic[1] == 'K' &&
-		((magic[2] == 0x03 && magic[3] == 0x04) ||
-			(magic[2] == 0x05 && magic[3] == 0x06) ||
-			(magic[2] == 0x07 && magic[3] == 0x08))
-	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-		srcFile.Close()
-		return stats, false, readErr
-	}
-	if !isZip {
-		if _, err := srcFile.Seek(0, io.SeekStart); err != nil {
-			srcFile.Close()
-			return stats, false, err
-		}
-	}
 
 	logDir := store.LogDir(repo, run.ID, attempt)
 	if err := os.MkdirAll(logDir, 0o700); err != nil {
-		srcFile.Close()
 		return stats, false, err
 	}
-	out, err := os.CreateTemp(logDir, ".log-*")
+	out, err := createLogFile(logDir)
 	if err != nil {
-		srcFile.Close()
 		return stats, false, err
 	}
 	outPath := out.Name()
@@ -332,7 +349,6 @@ func streamToCache(src string, store *cache.Store, repo github.Repo, run github.
 	bw := bufio.NewWriterSize(out, 1<<20)
 	counter := &countWriter{w: bw, max: maxBytes}
 	if isZip {
-		srcFile.Close()
 		if _, extractErr := archive.ExtractTo(counter, src, lim); extractErr != nil {
 			if errors.Is(extractErr, errTooLarge) {
 				stats.limited = true
@@ -341,15 +357,19 @@ func streamToCache(src string, store *cache.Store, repo github.Repo, run github.
 			return stats, true, extractErr
 		}
 	} else {
-		if _, copyErr := io.Copy(counter, srcFile); copyErr != nil {
-			srcFile.Close()
+		srcFile, err := os.Open(src)
+		if err != nil {
+			return stats, false, err
+		}
+		_, copyErr := io.CopyBuffer(counter, srcFile, make([]byte, 64*1024))
+		srcFile.Close()
+		if copyErr != nil {
 			if errors.Is(copyErr, errTooLarge) {
 				stats.limited = true
 				return stats, false, nil
 			}
 			return stats, false, copyErr
 		}
-		srcFile.Close()
 	}
 	if err := bw.Flush(); err != nil {
 		return stats, isZip, err
@@ -368,6 +388,12 @@ func streamToCache(src string, store *cache.Store, repo github.Repo, run github.
 	stats.bytes = counter.bytes
 	stats.lines = counter.lineCount()
 	return stats, isZip, nil
+}
+
+// createLogFile makes the temporary file the log is streamed into. It is a
+// variable so tests can force a failure.
+var createLogFile = func(dir string) (*os.File, error) {
+	return os.CreateTemp(dir, ".log-*")
 }
 
 var errTooLarge = errors.New("log exceeds configured limit")

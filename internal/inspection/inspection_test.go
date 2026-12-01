@@ -332,3 +332,78 @@ func TestStreamFilterManyMatchesStaysLinear(t *testing.T) {
 		t.Fatalf("scan took %s; after-context is not being compacted", elapsed)
 	}
 }
+
+// Extreme context windows must behave exactly like the in-memory filter,
+// including when the window is larger than the log.
+func TestStreamFilterExtremeContext(t *testing.T) {
+	contents := []string{"a\n", "a", "a\nb\nc\n", "x\nerror\ny\n", "", "\n"}
+	patterns := []*regexp.Regexp{nil, regexp.MustCompile("a"), regexp.MustCompile("error")}
+	for _, content := range contents {
+		for _, pat := range patterns {
+			for _, ctx := range []int{0, 1, 2, 100, 1000} {
+				for _, max := range []int{0, 1, 3} {
+					opt := FilterOptions{Pattern: pat, Context: ctx, MaxMatches: max}
+					want := Filter(SplitLines([]byte(content)), opt)
+					got, err := StreamFilter(strings.NewReader(content), opt, DefaultMaxLineBytes)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !reflect.DeepEqual(got, want) {
+						t.Fatalf("content %q pat %v ctx %d max %d:\n stream=%#v\n memory=%#v",
+							content, pat, ctx, max, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+// A line exactly at the scan limit must not be truncated; one byte more must be.
+func TestLineScannerLimitIsInclusive(t *testing.T) {
+	for _, n := range []int{2, 5, 64 * 1024, 64*1024 + 1, 200 * 1024} {
+		line := strings.Repeat("x", n)
+		sc := newLineScanner(strings.NewReader(line+"\n"), n)
+		got, truncated, err := sc.nextBytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if truncated || len(got) != n {
+			t.Fatalf("line of %d bytes at limit %d: len=%d truncated=%v", n, n, len(got), truncated)
+		}
+		sc = newLineScanner(strings.NewReader(line+"\n"), n-1)
+		got, truncated, err = sc.nextBytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !truncated || len(got) != n-1 {
+			t.Fatalf("line of %d bytes at limit %d: len=%d truncated=%v", n, n-1, len(got), truncated)
+		}
+		// The next call must report EOF, not repeat content.
+		if _, _, err := sc.nextBytes(); err == nil {
+			t.Fatal("expected EOF after the only line")
+		}
+	}
+}
+
+// Very long lines spanning many reader buffer fills must be consumed, reported
+// once, and not break line numbering.
+func TestLineScannerMultiChunkLongLine(t *testing.T) {
+	long := strings.Repeat("y", 500*1024)
+	content := "first\n" + long + "\nthird\n"
+	got, err := StreamFilter(strings.NewReader(content), FilterOptions{}, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TotalLines != 3 {
+		t.Fatalf("total lines = %d, want 3", got.TotalLines)
+	}
+	if got.TruncatedLines != 1 {
+		t.Fatalf("truncated = %d, want 1", got.TruncatedLines)
+	}
+	if len(got.Matches) != 3 || got.Matches[0].Text != "first" || got.Matches[2].Text != "third" {
+		t.Fatalf("matches = %#v", got.Matches)
+	}
+	if len(got.Matches[1].Text) != 1024 {
+		t.Fatalf("long line prefix = %d bytes, want 1024", len(got.Matches[1].Text))
+	}
+}

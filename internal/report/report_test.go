@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/0xA672/rnv/internal/discovery"
 	"github.com/0xA672/rnv/internal/github"
@@ -449,5 +450,104 @@ func TestExportReportsUnavailableLogs(t *testing.T) {
 	}
 	if sum.Jobs != 1 {
 		t.Fatalf("jobs = %d", sum.Jobs)
+	}
+}
+
+// A long name must be truncated on a rune boundary without panicking. The
+// previous truncation indexed s[len(s)] after shortening s, which is out of
+// range, so every job name longer than the cap crashed the export.
+func TestSlugTruncatesLongNamesSafely(t *testing.T) {
+	for _, name := range []string{
+		strings.Repeat("a", maxSlugBytes*3),
+		strings.Repeat("é", maxSlugBytes), // 2-byte runes on an odd boundary
+		strings.Repeat("現", maxSlugBytes), // 3-byte runes
+		strings.Repeat("🙂", maxSlugBytes), // 4-byte runes
+		strings.Repeat("ab-cd.", maxSlugBytes),
+	} {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("Slug(%d bytes) panicked: %v", len(name), r)
+				}
+			}()
+			got := Slug(name)
+			if len(got) > maxSlugBytes {
+				t.Fatalf("slug of %d bytes is %d bytes, over the cap", len(name), len(got))
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("slug of %d bytes is not valid UTF-8: %q", len(name), got)
+			}
+		}()
+	}
+	// Names made of letters must survive truncation: an empty slug would push
+	// the job onto the job-<id> fallback and lose the readable name entirely.
+	for _, name := range []string{
+		strings.Repeat("a", maxSlugBytes*3),
+		strings.Repeat("é", maxSlugBytes),
+		strings.Repeat("現", maxSlugBytes),
+		strings.Repeat("ab-cd.", maxSlugBytes),
+	} {
+		if got := Slug(name); got == "" {
+			t.Fatalf("slug of %d letter bytes is empty", len(name))
+		}
+	}
+}
+
+// The cap is inclusive: a name exactly at the cap is not truncated at all.
+func TestSlugAtExactCapIsUnchanged(t *testing.T) {
+	name := strings.Repeat("a", maxSlugBytes)
+	if got := Slug(name); got != name {
+		t.Fatalf("slug at the cap = %q (len %d), want the name unchanged", got, len(got))
+	}
+}
+
+// Many identical names must not be quadratic. The suffix probe is memoized per
+// base, so this is linear in the job count.
+func TestUniqueSlugsManyDuplicates(t *testing.T) {
+	const n = 20000
+	jobs := make([]Job, 0, n)
+	for i := 0; i < n; i++ {
+		jobs = append(jobs, Job{ID: int64(i + 1), Name: "test"})
+	}
+	start := time.Now()
+	slugs := uniqueSlugs(jobs)
+	d := time.Since(start)
+	if len(slugs) != n {
+		t.Fatalf("got %d slugs, want %d", len(slugs), n)
+	}
+	seen := map[string]bool{}
+	for _, s := range slugs {
+		if seen[s] {
+			t.Fatalf("duplicate slug %q", s)
+		}
+		seen[s] = true
+	}
+	if d > 2*time.Second {
+		t.Fatalf("uniqueSlugs(%d) took %v; the suffix probe is not memoized", n, d)
+	}
+}
+
+// Collision under a truncated base: two 200-byte names that share a prefix and
+// a distinct explicit suffix must still get distinct files.
+func TestUniqueSlugsTruncatedBases(t *testing.T) {
+	long := ""
+	for i := 0; i < 300; i++ {
+		long += "a"
+	}
+	jobs := []Job{
+		{ID: 1, Name: long + "-2"},
+		{ID: 2, Name: long},
+		{ID: 3, Name: long},
+	}
+	slugs := uniqueSlugs(jobs)
+	seen := map[string]bool{}
+	for id, s := range slugs {
+		if seen[s] {
+			t.Fatalf("job %d collides on %q", id, s)
+		}
+		seen[s] = true
+		if len(s) > maxSlugBytes {
+			t.Fatalf("slug %q is longer than the cap", s)
+		}
 	}
 }

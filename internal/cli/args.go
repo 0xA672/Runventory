@@ -213,7 +213,7 @@ var commandOnlyFlags = []struct {
 	{"stdout", []string{"logs"}},
 	{"out", []string{"export"}},
 	{"force", []string{"export"}},
-	{"no-logs", []string{"show", "jobs"}},
+	{"no-logs", []string{"show"}},
 }
 
 // validateFlags rejects command-specific flags given to a command that cannot

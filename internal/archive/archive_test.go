@@ -119,3 +119,54 @@ func TestReadZipNotAZip(t *testing.T) {
 		t.Fatal("expected error for non-zip input")
 	}
 }
+
+// Entry boundaries are joined with exactly one newline when an entry does not
+// already end with one. Nothing else is rewritten.
+func TestExtractToJoinRule(t *testing.T) {
+	path := writeZip(t, func(zw *zip.Writer) {
+		addFile(t, zw, "1_a.txt", []byte("first"), 0)
+		addFile(t, zw, "2_b.txt", []byte("second\n"), 0)
+		addFile(t, zw, "3_c.txt", []byte("third\n"), 0)
+	})
+	var buf bytes.Buffer
+	stats, err := ExtractTo(&buf, path, DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := buf.String(), "first\nsecond\nthird\n"; got != want {
+		t.Fatalf("joined = %q, want %q", got, want)
+	}
+	if stats.Entries != 3 {
+		t.Fatalf("entries = %d", stats.Entries)
+	}
+	if want := int64(len("first") + len("second\n") + len("third\n")); stats.Bytes != want {
+		t.Fatalf("bytes = %d, want %d", stats.Bytes, want)
+	}
+}
+
+func TestExtractToRejectsTraversal(t *testing.T) {
+	path := writeZip(t, func(zw *zip.Writer) {
+		addFile(t, zw, "../escape.txt", []byte("x"), 0)
+	})
+	var buf bytes.Buffer
+	if _, err := ExtractTo(&buf, path, DefaultLimits()); err == nil || !strings.Contains(err.Error(), "unsafe") {
+		t.Fatalf("err = %v, want unsafe entry error", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("content was written before rejection: %q", buf.String())
+	}
+}
+
+func TestExtractToEnforcesSizeDuringStreaming(t *testing.T) {
+	path := writeZip(t, func(zw *zip.Writer) {
+		addFile(t, zw, "big.txt", bytes.Repeat([]byte("a"), 4096), 0)
+	})
+	var buf bytes.Buffer
+	_, err := ExtractTo(&buf, path, Limits{MaxEntries: 4, MaxFileBytes: 512, MaxTotalBytes: 2048})
+	if err == nil {
+		t.Fatal("expected a size error")
+	}
+	if buf.Len() > 512 {
+		t.Fatalf("wrote %d bytes past the cap", buf.Len())
+	}
+}

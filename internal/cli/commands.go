@@ -230,9 +230,6 @@ func (a *App) checkIncomplete(res *retrieval.Result) int {
 		return ExitOK
 	}
 	a.errorf("rnv: incomplete retrieval: %s", res.Describe())
-	for _, warn := range res.Warnings {
-		a.errorf("rnv:   %s", warn)
-	}
 	return ExitIncomplete
 }
 
@@ -263,8 +260,15 @@ func orUnknown(s string) string {
 }
 
 func truncateText(s string, max int) string {
-	if len(s) <= max {
+	if max <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= max {
 		return s
 	}
-	return s[:max-1] + "…"
+	if max == 1 {
+		return string(runes[:1])
+	}
+	return string(runes[:max-1]) + "…"
 }

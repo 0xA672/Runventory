@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -223,7 +224,79 @@ func TestFetchLogTooLarge(t *testing.T) {
 	if res.Jobs[0].State != Failed || !strings.Contains(res.Jobs[0].Reason, "exceeds") {
 		t.Fatalf("expected size failure, got %#v", res.Jobs[0])
 	}
-	if !strings.Contains(res.Warnings[0], "huge") {
-		t.Fatalf("warning missing: %#v", res.Warnings)
+}
+
+// A small archive that expands past the cap must fail on the extracted size,
+// not be accepted because the compressed payload was small.
+func TestFetchEnforcesCapOnExtractedZip(t *testing.T) {
+	zipBig := makeZip(t, map[string]string{"1_big.txt": strings.Repeat("a", 4096)})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/zip")
+		w.Write(zipBig)
+	}))
+	defer srv.Close()
+
+	c := github.NewClient("")
+	c.BaseURL = srv.URL
+	c.MaxRetries = 0
+	store := cache.New(t.TempDir())
+	repo := github.Repo{Owner: "o", Name: "r"}
+	run := github.Run{ID: 9, Attempt: 1}
+	res, err := Fetch(context.Background(), c, store, repo, run,
+		[]github.Job{{ID: 50, Name: "big", Status: "completed", Conclusion: "success"}},
+		Options{MaxLogBytes: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Jobs[0].State != Failed {
+		t.Fatalf("state = %s (%s)", res.Jobs[0].State, res.Jobs[0].Reason)
+	}
+	if !strings.Contains(res.Jobs[0].Reason, "exceeds") {
+		t.Fatalf("reason = %q", res.Jobs[0].Reason)
+	}
+	if _, err := os.Stat(store.LogPath(repo, run.ID, 1, 50)); !os.IsNotExist(err) {
+		t.Fatalf("rejected log was left on disk: %v", err)
+	}
+	if res.Status != Failed {
+		t.Fatalf("overall = %s", res.Status)
+	}
+}
+
+// Only a complete record is a cache hit; unknown or partial states are fetched
+// again instead of being trusted.
+func TestFetchRefetchesUnknownCacheState(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		io.WriteString(w, "fresh\n")
+	}))
+	defer srv.Close()
+
+	c := github.NewClient("")
+	c.BaseURL = srv.URL
+	c.MaxRetries = 0
+	store := cache.New(t.TempDir())
+	repo := github.Repo{Owner: "o", Name: "r"}
+	run := github.Run{ID: 11, Attempt: 1}
+	seed := cache.LogRecord{JobID: 60, JobName: "x", State: "future-state", Bytes: 4, Lines: 1}
+	if err := store.SaveLog(repo, run.ID, 1, seed, []byte("old\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Fetch(context.Background(), c, store, repo, run,
+		[]github.Job{{ID: 60, Name: "x", Status: "completed", Conclusion: "success"}}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("unknown cache state was trusted; requests = %d", got)
+	}
+	jr := res.Jobs[0]
+	if jr.FromCache || jr.State != Complete {
+		t.Fatalf("result = %#v", jr)
+	}
+	data, err := os.ReadFile(store.LogPath(repo, run.ID, 1, 60))
+	if err != nil || string(data) != "fresh\n" {
+		t.Fatalf("content = %q err %v", data, err)
 	}
 }

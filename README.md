@@ -109,8 +109,18 @@ it (exit code 3).
 ## Retrieval semantics
 
 Logs are fetched per job from the job log endpoint, following redirects to short-lived
-download URLs. Responses that are ZIP archives are unpacked with strict entry validation;
-the extracted text is stored byte-for-byte.
+download URLs. Responses that are ZIP archives are unpacked with strict entry validation.
+
+Archive entry handling is deterministic and documented: entries are concatenated in
+archive order, and a single newline is inserted only when the previous entry does not
+already end with one. Nothing else is rewritten — no headers, no line removal, no
+whitespace changes — so a single-entry archive (the normal GitHub case) is stored exactly
+as provided.
+
+Log content is streamed to its final cache file in one pass. Memory use is independent of
+log size, and `--max-log-bytes` is enforced on the *extracted* content as well as on the
+downloaded payload, so a small archive that expands past the cap is rejected rather than
+materialized.
 
 Every job gets an independent retrieval state:
 
@@ -130,11 +140,15 @@ Other rules:
 - An empty log is a successful retrieval of empty content (`0` lines), not a failure.
 - An unsuccessful download is never treated as an empty log.
 - A file that cannot be fully retrieved is reported by name and reason.
-- Downloads are streamed to disk, bounded by `--max-log-bytes` (default 256 MiB).
+- Downloads and extracted content are streamed to disk, bounded by `--max-log-bytes`
+  (default 256 MiB) at both stages.
 - Bounded concurrency (`--concurrency`, 1–8, default 4) and bounded retries; server
   `Retry-After` / `X-RateLimit-Reset` guidance is respected, but a wait longer than the
   cap becomes a rate-limit error instead of hanging.
-- Partial logs are re-downloaded on the next run rather than trusted from cache.
+- Only a `complete` cache record counts as a cache hit; partial, missing, failed and
+  unknown states are fetched again.
+- One job's failure never aborts the others: download errors, store errors and unsafe
+  archives are recorded per job.
 
 ---
 
@@ -192,15 +206,26 @@ from conclusion:
 
 Export rules:
 
-- Files under `jobs/` are the authoritative evidence and are never rewritten.
-- `summary.md`, `metadata.json` and `full.log` are derived and say so.
-- Job names are slugified to safe file names; collisions get numeric suffixes.
-- The whole directory is assembled in a sibling temporary directory and moved into
-  place, and `metadata.json` is written last, so an interrupted export never looks
-  complete.
-- An existing target is refused unless `--force` is given.
+- Files under `jobs/` are the authoritative evidence and are never rewritten. They are
+  written from a stream, so exporting a large run does not buffer logs in memory.
+- `summary.md`, `metadata.json` and `full.log` are derived and say so; `full.log` is
+  streamed from the exported job files rather than built in memory.
+- Job names are slugified to safe file names; suffix collisions are resolved by probing
+  the used-name set, so two jobs can never share a file.
+- `metadata.json` never references a log file that was not written: if a log cannot be
+  read while exporting, its `log_file` and finding sources are removed and the job is
+  reported as unavailable.
+- The whole directory is assembled in a sibling temporary directory, `metadata.json` is
+  written last, and the result is moved into place with a single rename, so an
+  interrupted export never looks complete. Abandoned staging directories older than
+  24 hours are swept on the next export.
+- An existing target is refused unless `--force` is given. Replacement renames the old
+  report aside first, then moves the new one in, and always refuses targets that are the
+  working directory, its ancestors, a filesystem root, or a protected path such as the
+  cache directory.
 - `rnv export --job <name> -o path.log` writes a single raw log; without the `.log`
-  suffix it writes a directory.
+  suffix it writes a directory. Missing parent directories are created.
+- Exported files are created `0600` and directories `0700`.
 
 ---
 
@@ -229,12 +254,27 @@ Default location: the OS user cache directory (`%LocalAppData%\rnv` on Windows,
 
 - Run and job metadata is cached only for completed runs, so in-progress data is never
   stale.
-- Logs are cached per job and per attempt.
+- Logs are cached per job and per attempt. Cache hits read only the record and check that
+  the body exists, so a hit never loads the log into memory.
 - `--refresh` bypasses caches and re-downloads.
 - Negative results (missing/failed logs) are not cached, so they are retried next time.
+- Cache files are `0600` and directories `0700`, matching the sensitivity of CI logs.
 - `rnv cache info` prints location, run count, file count and size.
 - `rnv cache clear` removes only `<cache>/v1`, and refuses to run when the cache
   directory is a filesystem root or contains the working directory.
+
+---
+
+## Known limitations
+
+- Content hashes are not stored yet, so refresh cannot skip unchanged downloads and
+  integrity cannot be verified offline.
+- Export assembly is serial per job; very large runs could overlap reads and writes.
+- Directory replacement is atomic at the rename boundary but not crash-atomic: a power
+  loss can leave a staging directory (swept later) and, on Windows, a brief window where
+  the target is absent. Directory fsync is best effort and unsupported on Windows.
+- `--grep` and findings extraction load the selected log for inspection; only retrieval
+  and export are fully streaming.
 
 ---
 

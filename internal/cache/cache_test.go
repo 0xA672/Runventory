@@ -146,3 +146,24 @@ func TestSanitizeSegments(t *testing.T) {
 		t.Fatalf("dir = %s, want to contain %s", dir, want)
 	}
 }
+
+func TestLoadLogRecordWithoutBody(t *testing.T) {
+	store := New(t.TempDir())
+	repo := testRepo()
+	rec := LogRecord{JobID: 5, JobName: "x", State: "complete", Bytes: 4, Lines: 1}
+	if err := store.SaveLog(repo, 42, 1, rec, []byte("log\n")); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := store.LoadLogRecord(repo, 42, 1, 5)
+	if err != nil || !ok || got.State != "complete" || got.Bytes != 4 {
+		t.Fatalf("record = %#v ok=%v err=%v", got, ok, err)
+	}
+	// The record stays readable when the body is gone; retrieval checks the
+	// file separately before treating it as a cache hit.
+	if err := os.Remove(store.LogPath(repo, 42, 1, 5)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := store.LoadLogRecord(repo, 42, 1, 5); err != nil || !ok {
+		t.Fatalf("record must be readable without the body: ok=%v err=%v", ok, err)
+	}
+}

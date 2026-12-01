@@ -185,6 +185,7 @@ func orDash(s string) string {
 }
 
 func mdEscape(s string) string {
+	s = strings.ReplaceAll(s, "`", "'")
 	s = strings.ReplaceAll(s, "|", "\\|")
 	s = strings.ReplaceAll(s, "\n", " ")
 	return s

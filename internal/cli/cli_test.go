@@ -557,3 +557,16 @@ func TestPlainFlagDisablesColor(t *testing.T) {
 		t.Fatalf("ANSI escape emitted with --plain:\n%q", out)
 	}
 }
+
+func TestExportRefusesDangerousTarget(t *testing.T) {
+	e := newTestEnv(t)
+	for _, target := range []string{".", ".."} {
+		code, _, errOut := e.run("export", "-o", target, "--force")
+		if code != ExitFailure {
+			t.Fatalf("target %q: exit = %d (stderr %s)", target, code, errOut)
+		}
+		if !strings.Contains(errOut, "refusing") {
+			t.Fatalf("target %q: stderr = %s", target, errOut)
+		}
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -153,19 +154,49 @@ type LogRecord struct {
 	FromArchive bool      `json:"from_archive"`
 }
 
+// LogDir is the directory holding cached job logs and records.
+func (s *Store) LogDir(repo github.Repo, runID int64, attempt int) string {
+	return filepath.Join(s.RunDir(repo, runID, attempt), "jobs")
+}
+
 // SaveLog stores a retrieved log and its record.
 func (s *Store) SaveLog(repo github.Repo, runID int64, attempt int, rec LogRecord, data []byte) error {
 	if rec.JobID == 0 {
 		return errors.New("cannot cache log for job without ID")
 	}
-	dir := s.RunDir(repo, runID, attempt)
-	if err := os.MkdirAll(filepath.Join(dir, "jobs"), 0o755); err != nil {
-		return err
-	}
 	if err := fsutil.WriteFileAtomic(s.LogPath(repo, runID, attempt, rec.JobID), data); err != nil {
 		return err
 	}
-	return writeJSON(filepath.Join(dir, "jobs", fmt.Sprintf("%d.json", rec.JobID)), rec)
+	return s.SaveLogRecord(repo, runID, attempt, rec)
+}
+
+// SaveLogRecord writes only the log record. Retrieval streams the log file
+// itself into place and then calls this.
+func (s *Store) SaveLogRecord(repo github.Repo, runID int64, attempt int, rec LogRecord) error {
+	if rec.JobID == 0 {
+		return errors.New("cannot cache log for job without ID")
+	}
+	dir := s.LogDir(repo, runID, attempt)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	return writeJSON(filepath.Join(dir, fmt.Sprintf("%d.json", rec.JobID)), rec)
+}
+
+// OpenLog opens a cached log for streaming. The caller must close it.
+func (s *Store) OpenLog(repo github.Repo, runID int64, attempt int, jobID int64) (io.ReadCloser, error) {
+	return os.Open(s.LogPath(repo, runID, attempt, jobID))
+}
+
+// LoadLogRecord reads only the cached log record, leaving the log body on
+// disk. Cache hits do not need the content.
+func (s *Store) LoadLogRecord(repo github.Repo, runID int64, attempt int, jobID int64) (LogRecord, bool, error) {
+	var rec LogRecord
+	ok, err := readJSON(filepath.Join(s.LogDir(repo, runID, attempt), fmt.Sprintf("%d.json", jobID)), &rec)
+	if err != nil || !ok {
+		return LogRecord{}, false, err
+	}
+	return rec, true, nil
 }
 
 // LoadLog returns a cached log and its record.
@@ -197,15 +228,8 @@ func (s *Store) Clear() error {
 		return err
 	}
 	// Never delete a filesystem root or a directory containing the working dir.
-	if filepath.Dir(abs) == abs {
-		return fmt.Errorf("refusing to clear filesystem root %s", abs)
-	}
-	if wd, err := os.Getwd(); err == nil {
-		if wdAbs, err := filepath.Abs(wd); err == nil {
-			if wdAbs == abs || strings.HasPrefix(wdAbs, abs+string(filepath.Separator)) {
-				return fmt.Errorf("refusing to clear %s: it contains the working directory", abs)
-			}
-		}
+	if err := fsutil.GuardReplaceable(abs); err != nil {
+		return err
 	}
 	versionDir := filepath.Join(abs, Version)
 	if !fsutil.Exists(versionDir) {

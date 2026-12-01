@@ -1,11 +1,14 @@
 package report
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/0xA672/rnv/internal/fsutil"
 )
@@ -19,10 +22,14 @@ type ExportOptions struct {
 	Dir string
 	// Force replaces an existing target.
 	Force bool
-	// Read returns the raw log bytes for a job ID.
-	Read func(jobID int64) ([]byte, error)
+	// Read streams the raw log bytes for a job ID. The caller must be able to
+	// serve each requested job; the reader is closed by the exporter.
+	Read func(jobID int64) (io.ReadCloser, error)
 	// SingleJobID, when non-zero, exports only that job as a raw log file.
 	SingleJobID int64
+	// Protected lists paths that the export target must never be, delete, or
+	// contain (typically the cache directory).
+	Protected []string
 }
 
 // ExportSummary reports what was written.
@@ -65,21 +72,32 @@ func writeSingle(r *Report, opt ExportOptions) (ExportSummary, error) {
 	if fsutil.IsDir(target) {
 		return ExportSummary{}, fmt.Errorf("%s is a directory; pass a file path", target)
 	}
+	if err := fsutil.GuardReplaceable(target, opt.Protected...); err != nil {
+		return ExportSummary{}, err
+	}
 	if fsutil.Exists(target) && !opt.Force {
 		return ExportSummary{}, fmt.Errorf("%w: %s (use --force to overwrite)", ErrExportExists, target)
 	}
-	data, err := opt.Read(job.ID)
+	// Match writeDir semantics: create the parent rather than failing later.
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		return ExportSummary{}, err
+	}
+	rc, err := opt.Read(job.ID)
 	if err != nil {
 		return ExportSummary{}, fmt.Errorf("read log for %s: %w", job.Name, err)
 	}
-	if err := fsutil.WriteFileAtomic(target, data); err != nil {
+	defer rc.Close()
+	written, err := fsutil.WriteStreamAtomic(target, func(w io.Writer) (int64, error) {
+		return io.Copy(w, rc)
+	})
+	if err != nil {
 		return ExportSummary{}, err
 	}
 	return ExportSummary{
 		Path:   target,
 		Single: true,
 		Files:  []string{filepath.Base(target)},
-		Bytes:  int64(len(data)),
+		Bytes:  written,
 		Jobs:   1,
 	}, nil
 }
@@ -104,15 +122,17 @@ func (r *Report) PrepareExport() {
 func writeDir(r *Report, opt ExportOptions) (ExportSummary, error) {
 	r.PrepareExport()
 	target := filepath.Clean(opt.Dir)
-	if fsutil.Exists(target) {
-		if !opt.Force {
-			return ExportSummary{}, fmt.Errorf("%w: %s (use --force to overwrite)", ErrExportExists, target)
-		}
-	}
-	parent := filepath.Dir(target)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
+	if err := fsutil.GuardReplaceable(target, opt.Protected...); err != nil {
 		return ExportSummary{}, err
 	}
+	if fsutil.Exists(target) && !opt.Force {
+		return ExportSummary{}, fmt.Errorf("%w: %s (use --force to overwrite)", ErrExportExists, target)
+	}
+	parent := filepath.Dir(target)
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return ExportSummary{}, err
+	}
+	sweepStaleTempDirs(parent)
 	tmp, err := os.MkdirTemp(parent, ".rnv-export-*")
 	if err != nil {
 		return ExportSummary{}, err
@@ -125,48 +145,59 @@ func writeDir(r *Report, opt ExportOptions) (ExportSummary, error) {
 	}()
 
 	jobsDir := filepath.Join(tmp, "jobs")
-	if err := os.MkdirAll(jobsDir, 0o755); err != nil {
+	if err := os.MkdirAll(jobsDir, 0o700); err != nil {
 		return ExportSummary{}, err
 	}
 
 	summary := ExportSummary{Path: target}
-	var fullLog strings.Builder
-	fullLog.WriteString("# rnv: derived concatenation of job logs.\n")
-	fullLog.WriteString("# The authoritative, unmodified logs are the files under jobs/.\n")
+	written := make(map[string]bool, len(r.Jobs))
 
+	// Phase 1: stream each log straight to its authoritative file.
 	for i := range r.Jobs {
 		job := &r.Jobs[i]
 		if job.LogFile == "" {
 			summary.Unavailable = append(summary.Unavailable, job.Name+": "+orDash(job.LogReason))
 			continue
 		}
-		data, err := opt.Read(job.ID)
-		if err != nil {
-			summary.Unavailable = append(summary.Unavailable, job.Name+": "+err.Error())
+		rc, readErr := opt.Read(job.ID)
+		if readErr != nil {
+			summary.Unavailable = append(summary.Unavailable, job.Name+": "+readErr.Error())
 			continue
 		}
 		name := filepath.Base(job.LogFile)
-		rel := job.LogFile
-		if err := fsutil.WriteFileAtomic(filepath.Join(jobsDir, name), data); err != nil {
-			return ExportSummary{}, err
+		bytes, copyErr := fsutil.WriteStreamAtomic(filepath.Join(jobsDir, name), func(w io.Writer) (int64, error) {
+			return io.Copy(w, rc)
+		})
+		rc.Close()
+		if copyErr != nil {
+			summary.Unavailable = append(summary.Unavailable, job.Name+": "+copyErr.Error())
+			continue
 		}
-		summary.Files = append(summary.Files, rel)
-		summary.Bytes += int64(len(data))
+		written[job.LogFile] = true
+		summary.Files = append(summary.Files, job.LogFile)
+		summary.Bytes += bytes
 		summary.Jobs++
-
-		fmt.Fprintf(&fullLog, "\n# ===== job: %s (id %d) conclusion=%s log=%s =====\n",
-			job.Name, job.ID, job.Conclusion, job.LogStatus)
-		fullLog.Write(data)
-		if len(data) > 0 && data[len(data)-1] != '\n' {
-			fullLog.WriteByte('\n')
-		}
 	}
 
-	if err := fsutil.WriteFileAtomic(filepath.Join(tmp, "full.log"), []byte(fullLog.String())); err != nil {
+	// Phase 2: derive full.log from the files just written.
+	fullBytes, err := writeFullLog(filepath.Join(tmp, "full.log"), jobsDir, r, written)
+	if err != nil {
 		return ExportSummary{}, err
 	}
 	summary.Files = append(summary.Files, "full.log")
-	summary.Bytes += int64(fullLog.Len())
+	summary.Bytes += fullBytes
+
+	// Metadata is the completion marker: it must never reference a log file
+	// that was not written.
+	for i := range r.Jobs {
+		j := &r.Jobs[i]
+		if j.LogFile != "" && !written[j.LogFile] {
+			j.LogFile = ""
+			for k := range j.Findings {
+				j.Findings[k].Source = ""
+			}
+		}
+	}
 
 	md := []byte(r.Markdown())
 	if err := fsutil.WriteFileAtomic(filepath.Join(tmp, "summary.md"), md); err != nil {
@@ -175,7 +206,6 @@ func writeDir(r *Report, opt ExportOptions) (ExportSummary, error) {
 	summary.Files = append(summary.Files, "summary.md")
 	summary.Bytes += int64(len(md))
 
-	// metadata.json is written last: its presence marks a complete export.
 	meta, err := r.JSON()
 	if err != nil {
 		return ExportSummary{}, err
@@ -186,38 +216,157 @@ func writeDir(r *Report, opt ExportOptions) (ExportSummary, error) {
 	summary.Files = append(summary.Files, "metadata.json")
 	summary.Bytes += int64(len(meta))
 
-	if fsutil.Exists(target) {
-		if !opt.Force {
-			return ExportSummary{}, fmt.Errorf("%w: %s", ErrExportExists, target)
-		}
-		if err := os.RemoveAll(target); err != nil {
-			return ExportSummary{}, err
-		}
-	}
-	if err := os.Rename(tmp, target); err != nil {
+	if err := commitDir(tmp, target); err != nil {
 		return ExportSummary{}, err
 	}
 	committed = true
 	return summary, nil
 }
 
+// writeFullLog streams job logs into the derived concatenation, in report
+// order, without ever holding a whole log in memory.
+func writeFullLog(path, jobsDir string, r *Report, written map[string]bool) (int64, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	bw := bufio.NewWriterSize(f, 1<<20)
+	if _, err := io.WriteString(bw, "# rnv: derived concatenation of job logs.\n"+
+		"# The authoritative, unmodified logs are the files under jobs/.\n"); err != nil {
+		f.Close()
+		return 0, err
+	}
+	for i := range r.Jobs {
+		job := &r.Jobs[i]
+		if !written[job.LogFile] {
+			continue
+		}
+		if _, err := fmt.Fprintf(bw, "\n# ===== job: %s (id %d) conclusion=%s log=%s =====\n",
+			job.Name, job.ID, job.Conclusion, job.LogStatus); err != nil {
+			f.Close()
+			return 0, err
+		}
+		src, err := os.Open(filepath.Join(jobsDir, filepath.Base(job.LogFile)))
+		if err != nil {
+			f.Close()
+			return 0, err
+		}
+		tail := &lastByteWriter{w: bw}
+		n, copyErr := io.Copy(tail, src)
+		src.Close()
+		if copyErr != nil {
+			f.Close()
+			return 0, copyErr
+		}
+		if n > 0 && tail.last != '\n' {
+			bw.WriteByte('\n')
+		}
+	}
+	if err := bw.Flush(); err != nil {
+		f.Close()
+		return 0, err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return 0, err
+	}
+	if err := f.Close(); err != nil {
+		return 0, err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	return info.Size(), nil
+}
+
+type lastByteWriter struct {
+	w    io.Writer
+	last byte
+}
+
+func (l *lastByteWriter) Write(p []byte) (int, error) {
+	n, err := l.w.Write(p)
+	if n > 0 {
+		l.last = p[n-1]
+	}
+	return n, err
+}
+
+// commitDir moves the assembled report into place. When replacing, the old
+// report is renamed aside first so the destination is never absent for longer
+// than a single rename.
+func commitDir(tmp, target string) error {
+	if !fsutil.Exists(target) {
+		if err := os.Rename(tmp, target); err != nil {
+			return err
+		}
+		fsutil.SyncDir(filepath.Dir(target))
+		return nil
+	}
+	old := fmt.Sprintf("%s.rnv-old-%d", target, time.Now().UnixNano())
+	if err := os.Rename(target, old); err != nil {
+		return fmt.Errorf("cannot replace %s: %w", target, err)
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		if restoreErr := os.Rename(old, target); restoreErr != nil {
+			return fmt.Errorf("cannot move report into place: %w (previous report left at %s)", err, old)
+		}
+		return err
+	}
+	fsutil.SyncDir(filepath.Dir(target))
+	_ = os.RemoveAll(old)
+	return nil
+}
+
+// sweepStaleTempDirs removes abandoned export staging directories from a
+// previous crash. Recent ones are left alone in case another process is live.
+func sweepStaleTempDirs(parent string) {
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-24 * time.Hour)
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, ".rnv-export-") && !strings.Contains(name, ".rnv-old-") {
+			continue
+		}
+		if !e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(parent, name))
+	}
+}
+
 // uniqueSlugs assigns a filesystem-safe, collision-free name per job.
+//
+// Generated suffixes are themselves probed against the used set, so an
+// explicitly named job (for example "test-2") can never collide with a name
+// synthesized for a duplicate ("test").
 func uniqueSlugs(jobs []Job) map[int64]string {
 	out := make(map[int64]string, len(jobs))
-	used := make(map[string]int, len(jobs))
+	used := make(map[string]struct{}, len(jobs))
 	for _, j := range jobs {
 		base := Slug(j.Name)
 		if base == "" {
 			base = fmt.Sprintf("job-%d", j.ID)
 		}
 		name := base
-		if n, taken := used[name]; taken {
-			n++
-			used[name] = n
-			name = fmt.Sprintf("%s-%d", base, n)
-		} else {
-			used[name] = 1
+		if _, taken := used[name]; taken {
+			for n := 2; ; n++ {
+				candidate := fmt.Sprintf("%s-%d", base, n)
+				if _, clash := used[candidate]; !clash {
+					name = candidate
+					break
+				}
+			}
 		}
+		used[name] = struct{}{}
 		out[j.ID] = name
 	}
 	return out

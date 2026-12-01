@@ -3,7 +3,9 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -150,6 +152,7 @@ func (a *App) cmdExport(ctx context.Context, opt Options, client *github.Client,
 		Force:       opt.Force,
 		SingleJobID: singleID,
 		Read:        a.logReader(store, resolved),
+		Protected:   []string{store.Root},
 	})
 	if writeErr != nil {
 		return a.fail(writeErr)
@@ -196,17 +199,17 @@ func (a *App) printExportSummary(rep *report.Report, sum report.ExportSummary, o
 	fmt.Fprintf(a.Stdout, "Total: %s\n", humanBytes(sum.Bytes))
 }
 
-// logReader returns a reader of raw cached log bytes for export.
-func (a *App) logReader(store *cache.Store, resolved discovery.Resolved) func(jobID int64) ([]byte, error) {
+// logReader returns a streaming reader of raw cached log bytes for export.
+func (a *App) logReader(store *cache.Store, resolved discovery.Resolved) func(jobID int64) (io.ReadCloser, error) {
 	run := resolved.Selection.Run
-	return func(jobID int64) ([]byte, error) {
-		data, _, ok, err := store.LoadLog(resolved.Repo, run.ID, run.Attempt, jobID)
+	return func(jobID int64) (io.ReadCloser, error) {
+		rc, err := store.OpenLog(resolved.Repo, run.ID, run.Attempt, jobID)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("log for job %d is not cached", jobID)
+			}
 			return nil, err
 		}
-		if !ok {
-			return nil, fmt.Errorf("log for job %d is not cached", jobID)
-		}
-		return data, nil
+		return rc, nil
 	}
 }

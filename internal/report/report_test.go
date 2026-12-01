@@ -1,8 +1,10 @@
 package report
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -172,6 +174,45 @@ func TestUniqueSlugs(t *testing.T) {
 	}
 }
 
+func TestUniqueSlugsCollisionWithExplicitSuffix(t *testing.T) {
+	cases := [][]string{
+		{"test", "test", "test-2"},
+		{"test-2", "test", "test"},
+		{"test", "test-2", "test"},
+	}
+	for _, names := range cases {
+		jobs := make([]Job, 0, len(names))
+		for i, name := range names {
+			jobs = append(jobs, Job{ID: int64(i + 1), Name: name})
+		}
+		slugs := uniqueSlugs(jobs)
+		seen := map[string]int64{}
+		for id, slug := range slugs {
+			if other, clash := seen[slug]; clash {
+				t.Fatalf("names %v produced duplicate slug %q for jobs %d and %d", names, slug, other, id)
+			}
+			seen[slug] = id
+		}
+		if len(seen) != len(jobs) {
+			t.Fatalf("names %v produced %d slugs for %d jobs", names, len(seen), len(jobs))
+		}
+	}
+}
+
+func TestUniqueSlugsFallbackCollision(t *testing.T) {
+	jobs := []Job{
+		{ID: 3, Name: ""},      // falls back to job-3
+		{ID: 9, Name: "job-3"}, // explicit name that collides with the fallback
+	}
+	slugs := uniqueSlugs(jobs)
+	if slugs[3] != "job-3" {
+		t.Fatalf("fallback slug = %q", slugs[3])
+	}
+	if slugs[9] == slugs[3] {
+		t.Fatalf("explicit job-3 collided with fallback: %#v", slugs)
+	}
+}
+
 func TestExportDirectory(t *testing.T) {
 	rep := buildFixture(t)
 	logs := map[int64][]byte{
@@ -181,8 +222,10 @@ func TestExportDirectory(t *testing.T) {
 	parent := t.TempDir()
 	target := filepath.Join(parent, "ci-report")
 	sum, err := Write(rep, ExportOptions{
-		Dir:  target,
-		Read: func(jobID int64) ([]byte, error) { return logs[jobID], nil },
+		Dir: target,
+		Read: func(jobID int64) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(logs[jobID])), nil
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -238,7 +281,7 @@ func TestExportDirectory(t *testing.T) {
 
 func TestExportRefusesExistingTarget(t *testing.T) {
 	rep := buildFixture(t)
-	read := func(int64) ([]byte, error) { return []byte("x\n"), nil }
+	read := func(int64) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader("x\n")), nil }
 	target := t.TempDir()
 	if _, err := Write(rep, ExportOptions{Dir: target, Read: read}); !errors.Is(err, ErrExportExists) {
 		t.Fatalf("err = %v, want ErrExportExists", err)
@@ -254,7 +297,7 @@ func TestExportSingleJobFile(t *testing.T) {
 	sum, err := Write(rep, ExportOptions{
 		Dir:         target,
 		SingleJobID: 11,
-		Read:        func(int64) ([]byte, error) { return []byte("raw log\n"), nil },
+		Read:        func(int64) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader("raw log\n")), nil },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -266,7 +309,9 @@ func TestExportSingleJobFile(t *testing.T) {
 	if err != nil || string(data) != "raw log\n" {
 		t.Fatalf("content = %q err %v", data, err)
 	}
-	if _, err := Write(rep, ExportOptions{Dir: target, SingleJobID: 11, Read: func(int64) ([]byte, error) { return nil, nil }}); !errors.Is(err, ErrExportExists) {
+	if _, err := Write(rep, ExportOptions{Dir: target, SingleJobID: 11, Read: func(int64) (io.ReadCloser, error) {
+		return nil, errors.New("unexpected read")
+	}}); !errors.Is(err, ErrExportExists) {
 		t.Fatalf("expected ErrExportExists, got %v", err)
 	}
 }
@@ -277,8 +322,10 @@ func TestExportReportsUnavailableLogs(t *testing.T) {
 	rep := Build(Input{Resolved: resolved, Jobs: jobs, Results: results})
 	target := filepath.Join(t.TempDir(), "out")
 	sum, err := Write(rep, ExportOptions{
-		Dir:  target,
-		Read: func(jobID int64) ([]byte, error) { return []byte("ok\n"), nil },
+		Dir: target,
+		Read: func(jobID int64) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader("ok\n")), nil
+		},
 	})
 	if err != nil {
 		t.Fatal(err)

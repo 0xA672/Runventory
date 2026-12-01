@@ -74,7 +74,7 @@ func labelStyle(label string) string {
 // StatusBadge renders an aligned, colorized badge for terminal output.
 func (s Style) StatusBadge(conclusion, status string) string {
 	label := ConclusionLabel(conclusion, status)
-	return s.paint(labelStyle(label), fmt.Sprintf("%-6s", label))
+	return s.paint(labelStyle(label), fmt.Sprintf("%-7s", label))
 }
 
 // WriteText writes the concise terminal summary.
@@ -171,8 +171,6 @@ func completenessNote(r *Report) string {
 		return "  (partial: some logs were unavailable)"
 	case "failed":
 		return "  (failed: no logs could be retrieved)"
-	case "missing":
-		return "  (missing: no logs were available)"
 	}
 	return ""
 }
@@ -195,11 +193,15 @@ func short(sha string) string {
 }
 
 func truncate(s string, max int) string {
-	if len(s) <= max {
+	if max <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= max {
 		return s
 	}
-	if max <= 1 {
-		return s[:max]
+	if max == 1 {
+		return string(runes[:1])
 	}
-	return s[:max-1] + "…"
+	return string(runes[:max-1]) + "…"
 }

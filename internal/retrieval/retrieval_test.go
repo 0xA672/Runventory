@@ -300,3 +300,65 @@ func TestFetchRefetchesUnknownCacheState(t *testing.T) {
 		t.Fatalf("content = %q err %v", data, err)
 	}
 }
+
+// A payload that merely starts with "PK" but is not a ZIP archive must be
+// stored as a plain log, byte for byte, and reported as non-archive.
+func TestZipMagicDetection(t *testing.T) {
+	cases := []struct {
+		head []byte
+		want bool
+	}{
+		{[]byte("PK\x03\x04"), true},
+		{[]byte("PK\x05\x06"), true},
+		{[]byte("PK\x07\x08"), true},
+		{[]byte("PK\x03\x05"), false},
+		{[]byte("PK"), false},
+		{[]byte("plain"), false},
+		{[]byte(""), false},
+	}
+	for _, tc := range cases {
+		if got := isZipMagic(tc.head, len(tc.head)); got != tc.want {
+			t.Fatalf("isZipMagic(%q) = %v, want %v", tc.head, got, tc.want)
+		}
+	}
+}
+
+// The download is classified from the bytes it already streamed, so a plain log
+// is written to the cache verbatim without being reopened for sniffing.
+func TestPlainLogStartingWithPKIsStoredVerbatim(t *testing.T) {
+	payload := "PK not really a zip archive\nsecond line\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, payload)
+	}))
+	defer srv.Close()
+
+	c := github.NewClient("")
+	c.BaseURL = srv.URL
+	c.MaxRetries = 0
+	store := cache.New(t.TempDir())
+	repo := github.Repo{Owner: "o", Name: "r"}
+	run := github.Run{ID: 5, Attempt: 1}
+	jobs := []github.Job{{ID: 9, Name: "plain", Status: "completed", Conclusion: "success"}}
+
+	res, err := Fetch(context.Background(), c, store, repo, run, jobs, Options{Concurrency: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := res.Jobs[0]
+	if got.State != Complete {
+		t.Fatalf("state = %s (%s)", got.State, got.Reason)
+	}
+	if got.FromArchive {
+		t.Fatal("a non-archive payload was reported as an archive")
+	}
+	data, err := os.ReadFile(got.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != payload {
+		t.Fatalf("stored %q, want %q", data, payload)
+	}
+	if got.Lines != 2 {
+		t.Fatalf("lines = %d, want 2", got.Lines)
+	}
+}

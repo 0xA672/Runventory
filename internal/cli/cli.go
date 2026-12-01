@@ -144,6 +144,11 @@ func (a *App) RunContext(ctx context.Context, args []string) int {
 	}
 	if len(jobs) == 0 {
 		a.errorf("rnv: run %d has no jobs", resolved.Selection.Run.ID)
+		if opt.NoLogs {
+			// `jobs --no-logs` asked for metadata only, and there is none: the
+			// listing is complete and empty, not a failed retrieval.
+			return a.checkConclusion(resolved, opt)
+		}
 		return ExitUnavailable
 	}
 

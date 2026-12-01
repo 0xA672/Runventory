@@ -73,16 +73,28 @@ func newDownloadHTTPClient() *http.Client {
 	}
 }
 
+// checkRedirect follows redirects but strips credentials the moment the
+// destination differs from the immediately preceding hop.
+//
+// Comparing with via[0] alone would be wrong: A -> B (stripped) -> A would
+// restore the header that http.Client replays from the original request. Only a
+// redirect that stayed on the previous host may keep the credential, so a
+// chain that leaves the API host and comes back does not re-attach the token.
 func checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return fmt.Errorf("stopped after 10 redirects")
 	}
 	// Log download URLs redirect to short-lived storage hosts that must not
 	// receive the API token.
-	if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+	if len(via) > 0 && !sameOrigin(req.URL, via[len(via)-1].URL) {
 		req.Header.Del("Authorization")
 	}
 	return nil
+}
+
+// sameOrigin reports whether two URLs share scheme and host.
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
 }
 
 func (c *Client) logf(format string, args ...any) {
@@ -352,57 +364,197 @@ type RunFilter struct {
 }
 
 // ListRuns returns workflow runs newest first, up to the client's page cap.
+//
+// Listing runs on every invocation, so it is shaped to minimize round trips
+// and never to fetch a page it cannot use:
+//
+//   - the first page asks for 30 runs (warmupPageSize), which is what a
+//     commit- or branch-scoped query needs, so the common case is one request
+//     instead of 100 runs of payload;
+//   - when the server advertises Link headers they are authoritative, and the
+//     remaining pages are walked in order, stopping exactly when the server
+//     says there is no next page;
+//   - when there is no Link header (proxies, some GHES deployments),
+//     total_count bounds the page count exactly, so those pages are fetched
+//     concurrently. Concurrency is safe here precisely because the number of
+//     pages is known in advance: no speculative request is ever issued.
+//
+// Server filters (branch, event, head_sha) are passed through so pages are as
+// selective as possible.
 func (c *Client) ListRuns(ctx context.Context, repo Repo, f RunFilter) ([]Run, error) {
 	if err := repo.Validate(); err != nil {
 		return nil, err
 	}
-	q := url.Values{}
-	q.Set("per_page", "100")
+	base := url.Values{}
 	if f.Branch != "" {
-		q.Set("branch", f.Branch)
+		base.Set("branch", f.Branch)
 	}
 	if f.Event != "" {
-		q.Set("event", f.Event)
+		base.Set("event", f.Event)
 	}
 	if f.HeadSHA != "" {
-		q.Set("head_sha", f.HeadSHA)
+		base.Set("head_sha", f.HeadSHA)
 	}
 	limit := f.PageLimit
 	if limit <= 0 {
 		limit = c.maxPages()
 	}
-	var all []Run
-	for page := 1; page <= limit; page++ {
+	pagePath := func(page, perPage int) string {
+		q := url.Values{}
+		for k, v := range base {
+			q[k] = v
+		}
+		q.Set("per_page", strconv.Itoa(perPage))
 		q.Set("page", strconv.Itoa(page))
-		path := c.repoPath(repo) + "/actions/runs?" + q.Encode()
-		var pr runsPage
-		hdr := make(http.Header)
-		if err := c.doJSONHeader(ctx, http.MethodGet, path, &pr, hdr); err != nil {
+		return c.repoPath(repo) + "/actions/runs?" + q.Encode()
+	}
+
+	var pr runsPage
+	hdr := make(http.Header)
+	if err := c.doJSONHeader(ctx, http.MethodGet, pagePath(1, warmupPageSize), &pr, hdr); err != nil {
+		return nil, err
+	}
+	all := pr.WorkflowRuns
+	if len(all) < warmupPageSize {
+		// A short page is the last page; this is the whole answer.
+		return filterByWorkflow(all, f.Workflow), nil
+	}
+	if limit < 2 {
+		return filterByWorkflow(all, f.Workflow), nil
+	}
+	if _, hasLink := linkRelNext(hdr); hasLink {
+		rest, err := c.listRunsLinked(ctx, pagePath, 2, limit)
+		if err != nil {
 			return nil, err
 		}
-		all = append(all, pr.WorkflowRuns...)
-		if len(pr.WorkflowRuns) == 0 {
+		all = append(all, rest...)
+	} else if pr.TotalCount > 0 {
+		pages := pageCount(pr.TotalCount, len(all), limit)
+		rest, err := c.listRunsParallel(ctx, pagePath, 2, pages)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, rest...)
+	} else {
+		// Neither Link nor total_count: walk the pages in order and stop at the
+		// first short one, which is the only remaining termination signal.
+		rest, err := c.listRunsLinked(ctx, pagePath, 2, limit)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, rest...)
+	}
+	return filterByWorkflow(all, f.Workflow), nil
+}
+
+// warmupPageSize is the first page size for run listing. It matches GitHub's
+// own default, which keeps the common one-page case a single small response.
+const warmupPageSize = 30
+
+// pageCount returns how many pages in total are needed to cover total items
+// once already items have been seen, capped by limit.
+func pageCount(total, already, limit int) int {
+	if total <= already || total <= 0 {
+		return 1
+	}
+	pages := 1 + (total-already+listPerPage-1)/listPerPage
+	if pages > limit {
+		pages = limit
+	}
+	return pages
+}
+
+// listPerPage is the page size used for every page after the warm-up page.
+const listPerPage = 100
+
+func filterByWorkflow(runs []Run, want string) []Run {
+	if want == "" {
+		return runs
+	}
+	filtered := runs[:0]
+	for _, r := range runs {
+		if matchesWorkflow(r, want) {
+			filtered = append(filtered, r)
+		}
+	}
+	return filtered
+}
+
+// listRunsLinked walks pages from start to limit in order, following the
+// server's Link header. It stops at the first page that is short or that has no
+// next link, so it never requests a page the server did not offer.
+func (c *Client) listRunsLinked(ctx context.Context, pagePath func(page, perPage int) string, start, limit int) ([]Run, error) {
+	var out []Run
+	for page := start; page <= limit; page++ {
+		var pr runsPage
+		hdr := make(http.Header)
+		if err := c.doJSONHeader(ctx, http.MethodGet, pagePath(page, listPerPage), &pr, hdr); err != nil {
+			return out, err
+		}
+		out = append(out, pr.WorkflowRuns...)
+		if len(pr.WorkflowRuns) < listPerPage {
 			break
 		}
-		if next, present := linkRelNext(hdr); present {
-			if !next {
-				break
-			}
-		} else if pr.TotalCount > 0 && len(all) >= pr.TotalCount {
-			// No Link header (some proxies/GHES): fall back to total_count.
+		if next, present := linkRelNext(hdr); present && !next {
 			break
 		}
 	}
-	if f.Workflow != "" {
-		filtered := all[:0]
-		for _, r := range all {
-			if matchesWorkflow(r, f.Workflow) {
-				filtered = append(filtered, r)
-			}
-		}
-		all = filtered
+	return out, nil
+}
+
+// listRunsParallel fetches pages start..limit concurrently and reassembles them
+// in page order. The caller only invokes it when the page count is known from
+// total_count, so every request is one the serial path would also have made.
+//
+// Results are placed by page number, never by arrival order: pages complete out
+// of order by definition, and returning them in completion order would silently
+// reorder the run list that selection depends on.
+func (c *Client) listRunsParallel(ctx context.Context, pagePath func(page, perPage int) string, start, limit int) ([]Run, error) {
+	if start > limit {
+		return nil, nil
 	}
-	return all, nil
+	type pageResult struct {
+		page int
+		runs []Run
+		err  error
+	}
+	// Buffered so a failing page cannot leave a goroutine blocked forever.
+	results := make(chan pageResult, limit-start+1)
+	for page := start; page <= limit; page++ {
+		page := page
+		go func() {
+			var pr runsPage
+			if err := c.doJSON(ctx, http.MethodGet, pagePath(page, listPerPage), &pr); err != nil {
+				results <- pageResult{page: page, err: err}
+				return
+			}
+			results <- pageResult{page: page, runs: pr.WorkflowRuns}
+		}()
+	}
+	byPage := make([][]Run, limit-start+1)
+	var firstErr error
+	for i := 0; i < limit-start+1; i++ {
+		res := <-results
+		if res.err != nil {
+			if firstErr == nil {
+				firstErr = res.err
+			}
+			continue
+		}
+		byPage[res.page-start] = res.runs
+	}
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	var out []Run
+	for _, runs := range byPage {
+		out = append(out, runs...)
+		if len(runs) < listPerPage {
+			// Everything after a short page is beyond the end of the listing.
+			break
+		}
+	}
+	return out, nil
 }
 
 func matchesWorkflow(r Run, want string) bool {
@@ -468,6 +620,12 @@ func (c *Client) GetRun(ctx context.Context, repo Repo, runID int64, attempt int
 }
 
 // ListJobs returns every job of the given run attempt.
+//
+// A run's jobs are bounded (GitHub caps a matrix at 256 jobs) and the caller
+// always needs all of them, so the first page is already the maximum size. The
+// page count is then known exactly from total_count and the remaining pages are
+// fetched concurrently: no speculative request, and pagination latency is the
+// slowest page rather than the sum of pages.
 func (c *Client) ListJobs(ctx context.Context, repo Repo, runID int64, attempt int) ([]Job, error) {
 	if err := repo.Validate(); err != nil {
 		return nil, err
@@ -476,27 +634,103 @@ func (c *Client) ListJobs(ctx context.Context, repo Repo, runID int64, attempt i
 	if attempt > 0 {
 		base += fmt.Sprintf("/attempts/%d", attempt)
 	}
-	var all []Job
-	for page := 1; page <= c.maxPages(); page++ {
-		path := fmt.Sprintf("%s/jobs?per_page=100&page=%d", base, page)
-		var jp jobsPage
-		hdr := make(http.Header)
-		if err := c.doJSONHeader(ctx, http.MethodGet, path, &jp, hdr); err != nil {
+	pagePath := func(page int) string {
+		return fmt.Sprintf("%s/jobs?per_page=%d&page=%d", base, listPerPage, page)
+	}
+	limit := c.maxPages()
+
+	var jp jobsPage
+	hdr := make(http.Header)
+	if err := c.doJSONHeader(ctx, http.MethodGet, pagePath(1), &jp, hdr); err != nil {
+		return nil, err
+	}
+	all := jp.Jobs
+	if len(all) < listPerPage {
+		return all, nil
+	}
+
+	if next, present := linkRelNext(hdr); present && !next {
+		return all, nil
+	}
+	pages := pageCount(jp.TotalCount, len(all), limit)
+	if pages > 1 {
+		rest, err := c.listJobsParallel(ctx, pagePath, 2, pages)
+		if err != nil {
 			return nil, err
 		}
-		all = append(all, jp.Jobs...)
-		if len(jp.Jobs) == 0 {
+		all = append(all, rest...)
+		return all, nil
+	}
+	// No usable total_count: fall back to walking pages in order.
+	for page := 2; page <= limit; page++ {
+		var next jobsPage
+		hdr := make(http.Header)
+		if err := c.doJSONHeader(ctx, http.MethodGet, pagePath(page), &next, hdr); err != nil {
+			return nil, err
+		}
+		all = append(all, next.Jobs...)
+		if len(next.Jobs) < listPerPage {
 			break
 		}
-		if next, present := linkRelNext(hdr); present {
-			if !next {
-				break
-			}
-		} else if jp.TotalCount > 0 && len(all) >= jp.TotalCount {
+		if n, present := linkRelNext(hdr); present && !n {
 			break
 		}
 	}
 	return all, nil
+}
+
+// listJobsParallel fetches job pages start..limit concurrently and reassembles
+// them in page order. The caller invokes it only when total_count makes the page
+// count exact, so no speculative request is issued.
+//
+// Pages complete out of order, so results are placed by page number rather than
+// by arrival order: job order is part of the report.
+func (c *Client) listJobsParallel(ctx context.Context, pagePath func(int) string, start, limit int) ([]Job, error) {
+	if start > limit {
+		return nil, nil
+	}
+	type pageResult struct {
+		page int
+		jobs []Job
+		err  error
+	}
+	// Buffered so a failing page cannot leave a goroutine blocked forever.
+	results := make(chan pageResult, limit-start+1)
+	for page := start; page <= limit; page++ {
+		page := page
+		go func() {
+			var jp jobsPage
+			if err := c.doJSON(ctx, http.MethodGet, pagePath(page), &jp); err != nil {
+				results <- pageResult{page: page, err: err}
+				return
+			}
+			results <- pageResult{page: page, jobs: jp.Jobs}
+		}()
+	}
+	byPage := make([][]Job, limit-start+1)
+	var firstErr error
+	for i := 0; i < limit-start+1; i++ {
+		res := <-results
+		if res.err != nil {
+			if firstErr == nil {
+				firstErr = res.err
+			}
+			continue
+		}
+		byPage[res.page-start] = res.jobs
+	}
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	var out []Job
+	for _, jobs := range byPage {
+		out = append(out, jobs...)
+		if len(jobs) < listPerPage {
+			// Everything after a short page is beyond the end of the listing.
+			break
+		}
+	}
+	return out, nil
 }
 
 // DownloadJobLog requests the job log archive and returns its body stream.

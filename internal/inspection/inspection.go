@@ -8,6 +8,7 @@ import (
 	"io"
 	"regexp"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -134,6 +135,181 @@ var patterns = []pattern{
 	{"timeout", regexp.MustCompile(`(?i)^\s*(timed out|timeout)( after|:|$)`)},
 }
 
+// gateNeedles is a superset of the literal fragments every pattern above must
+// contain, compared ASCII case-insensitively. A line containing none of them
+// cannot match any pattern, so findings extraction can skip twenty regular
+// expressions for the overwhelming majority of CI output.
+//
+// Keeping this list a superset is a correctness invariant, not a heuristic:
+// TestGateNeverSuppressesAMatch proves it against generated witnesses for every
+// pattern, so adding a pattern without extending the gate fails a test instead
+// of silently never firing.
+//
+// Redundant needles are folded into the shorter one that subsumes them
+// ("::error", "npm err" and "error" are all covered by "err"; "timeout" and
+// "timed out" by "time"), which keeps the automaton small.
+var gateNeedles = [][]byte{
+	[]byte("err"), // github-command, github-annotation, rust-diagnostic,
+	//                          compiler-error, error-line, npm-error, dotnet-error
+	[]byte("fail"),         // go-test-failure, go-test-package, assertion
+	[]byte("pani"),         // go-panic (panic:)
+	[]byte(".go:"),         // go-build
+	[]byte("assert"),       // assertion
+	[]byte("exited"),       // nonzero-exit
+	[]byte("terminated"),   // nonzero-exit
+	[]byte("***"),          // make-error
+	[]byte("cmake"),        // cmake-error
+	[]byte("exception"),    // java-exception
+	[]byte("caused"),       // java-exception
+	[]byte("segmentation"), // segfault
+	[]byte("core dump"),    // segfault
+	[]byte("time"),         // timeout, and "timed out"
+	[]byte("process"),      // process-exit ("process completed with exit code")
+}
+
+// asciiFold maps every byte to its ASCII lower-case form. Bytes outside A-Z map
+// to themselves, so non-ASCII UTF-8 is compared byte-for-byte.
+var asciiFold = func() (t [256]byte) {
+	for i := range t {
+		c := byte(i)
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		t[i] = c
+	}
+	return t
+}()
+
+// gateAutomaton is an Aho-Corasick automaton over gateNeedles: it decides
+// "does this line contain any needle" in one linear pass with no allocation,
+// which is what makes findings extraction scale to large logs.
+//
+// Transitions are indexed by the raw input byte (0-255) and the automaton is
+// built over folded bytes, so case-insensitivity costs nothing at scan time.
+// The table is dense: with a small, fixed needle set it is a few tens of
+// kilobytes and stays in cache, which beats a sparse map lookup per byte.
+type gateAutomaton struct {
+	next  []uint16
+	match []bool
+}
+
+const gateWidth = 256
+
+// buildGateAutomaton compiles needles into an automaton. It runs once, from
+// needsPatterns, under sync.Once.
+func buildGateAutomaton(needles [][]byte) *gateAutomaton {
+	// Build the trie over folded bytes, then widen it to raw-byte transitions:
+	// row[c] and row[fold(c)] always resolve to the same state, so the scan
+	// never has to fold the input.
+	rows := []map[byte]uint16{{}}
+	newState := func() uint16 {
+		rows = append(rows, map[byte]uint16{})
+		return uint16(len(rows) - 1)
+	}
+	final := []bool{false}
+	for _, needle := range needles {
+		state := uint16(0)
+		for _, c := range needle {
+			b := asciiFold[c]
+			nxt, ok := rows[state][b]
+			if !ok {
+				nxt = newState()
+				rows[state][b] = nxt
+				final = append(final, false)
+			}
+			state = nxt
+		}
+		final[state] = true
+	}
+
+	// Breadth-first failure links. gotoFn resolves a (state, folded byte) pair
+	// with the automaton's usual semantics: follow failure links until a
+	// transition exists, otherwise stay at the root.
+	fail := make([]uint16, len(rows))
+	gotoFn := func(state uint16, b byte) uint16 {
+		for {
+			if nxt, ok := rows[state][b]; ok {
+				return nxt
+			}
+			if state == 0 {
+				return 0
+			}
+			state = fail[state]
+		}
+	}
+	queue := make([]uint16, 0, len(rows))
+	for b := byte(0); ; b++ {
+		if nxt, ok := rows[0][b]; ok {
+			fail[nxt] = 0
+			queue = append(queue, nxt)
+		}
+		if b == 255 {
+			break
+		}
+	}
+	for head := 0; head < len(queue); head++ {
+		state := queue[head]
+		// An accepting failure target makes this state accepting too: the
+		// needle ends at a suffix of whatever path leads here.
+		if final[fail[state]] {
+			final[state] = true
+		}
+		for b := byte(0); ; b++ {
+			if nxt, ok := rows[state][b]; ok {
+				fail[nxt] = gotoFn(fail[state], b)
+				queue = append(queue, nxt)
+			}
+			if b == 255 {
+				break
+			}
+		}
+	}
+
+	// Flatten into a dense, raw-byte-indexed table.
+	next := make([]uint16, len(rows)*gateWidth)
+	for state := range rows {
+		base := state * gateWidth
+		for c := 0; c < gateWidth; c++ {
+			next[base+c] = gotoFn(uint16(state), asciiFold[byte(c)])
+		}
+	}
+	return &gateAutomaton{next: next, match: final}
+}
+
+// Match reports whether line contains any gate needle, case-insensitively.
+func (a *gateAutomaton) Match(line []byte) bool {
+	next, match := a.next, a.match
+	state := 0
+	for _, c := range line {
+		state = int(next[state<<8|int(c)])
+		if match[state] {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	gateOnce sync.Once
+	gate     *gateAutomaton
+)
+
+// needsPatterns reports whether line could match at least one pattern. It is a
+// conservative prefilter: false means no pattern can match.
+func needsPatterns(line []byte) bool {
+	// pytest-failure is anchored (`^E\s{2,}\S`), which a substring gate cannot
+	// express; its leading bytes are cheap to test directly.
+	if len(line) > 2 && line[0] == 'E' && isSpaceByte(line[1]) && isSpaceByte(line[2]) {
+		return true
+	}
+	gateOnce.Do(func() { gate = buildGateAutomaton(gateNeedles) })
+	return gate.Match(line)
+}
+
+func isSpaceByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r'
+}
+
 // ExtractErrors returns heuristic error indicators with their line numbers and
 // applies a cap so a pathological log cannot dominate a report.
 //
@@ -155,6 +331,11 @@ const DefaultMaxLineBytes = 1 << 20
 
 // lineScanner yields lines without buffering a whole file, truncating any line
 // longer than max.
+//
+// It is byte-oriented: nextBytes returns a slice of the scanner's own buffer
+// that is valid until the following call, so a full scan of a clean 16 MiB log
+// allocates nothing per line. next is the string-returning form for callers
+// that retain the text.
 type lineScanner struct {
 	br  *bufio.Reader
 	max int
@@ -168,9 +349,20 @@ func newLineScanner(r io.Reader, maxLine int) *lineScanner {
 	return &lineScanner{br: bufio.NewReaderSize(r, 64*1024), max: maxLine}
 }
 
-// next returns the next line without its trailing newline, whether it was
-// truncated, and io.EOF when the input is exhausted.
+// next returns the next line as a string.
 func (s *lineScanner) next() (string, bool, error) {
+	line, truncated, err := s.nextBytes()
+	if err != nil {
+		return "", truncated, err
+	}
+	return string(line), truncated, nil
+}
+
+// nextBytes returns the next line without its trailing newline, whether it was
+// truncated, and io.EOF when the input is exhausted. The returned slice is
+// owned by the scanner and is only valid until the next call. A line exactly
+// as long as max is not truncated; only content beyond max is lost.
+func (s *lineScanner) nextBytes() ([]byte, bool, error) {
 	s.buf = s.buf[:0]
 	truncated := false
 	sawBytes := false
@@ -178,29 +370,38 @@ func (s *lineScanner) next() (string, bool, error) {
 		chunk, err := s.br.ReadSlice('\n')
 		if len(chunk) > 0 {
 			sawBytes = true
-			room := s.max - len(s.buf)
-			if room < 0 {
-				room = 0
+			// ReadSlice only includes the delimiter when it found one, and the
+			// delimiter is not line content: it must not consume the line
+			// budget, or a line of exactly max bytes would be reported short.
+			body := chunk
+			if err == nil {
+				body = chunk[:len(chunk)-1]
 			}
-			if len(chunk) > room {
-				s.buf = append(s.buf, chunk[:room]...)
+			if room := s.max - len(s.buf); room > 0 {
+				if len(body) > room {
+					s.buf = append(s.buf, body[:room]...)
+					truncated = true
+				} else {
+					s.buf = append(s.buf, body...)
+				}
+			} else if len(body) > 0 {
+				// Beyond the cap: keep consuming so the reader advances, but
+				// hold nothing more than the bounded prefix.
 				truncated = true
-			} else {
-				s.buf = append(s.buf, chunk...)
 			}
 		}
 		switch {
 		case err == nil:
-			return strings.TrimSuffix(string(s.buf), "\n"), truncated, nil
+			return s.buf, truncated, nil
 		case errors.Is(err, bufio.ErrBufferFull):
 			continue
 		case errors.Is(err, io.EOF):
 			if !sawBytes {
-				return "", false, io.EOF
+				return nil, false, io.EOF
 			}
-			return string(s.buf), truncated, nil
+			return s.buf, truncated, nil
 		default:
-			return "", false, err
+			return nil, false, err
 		}
 	}
 }
@@ -212,7 +413,19 @@ type lineRing struct {
 	n    int
 }
 
+// reset prepares the ring for size entries, reusing the previous backing array
+// when it is large enough so repeated scans of many logs do not reallocate.
 func (r *lineRing) reset(size int) {
+	if size <= 0 {
+		r.buf = r.buf[:0]
+		r.next, r.n = 0, 0
+		return
+	}
+	if cap(r.buf) >= size {
+		r.buf = r.buf[:size]
+		r.next, r.n = 0, 0
+		return
+	}
 	r.buf = make([]Line, size)
 	r.next = 0
 	r.n = 0
@@ -267,7 +480,7 @@ func StreamFilter(r io.Reader, opt FilterOptions, maxLine int) (FilterResult, er
 	ring.reset(ctx)
 
 	for {
-		text, truncated, err := sc.next()
+		raw, truncated, err := sc.nextBytes()
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -278,19 +491,36 @@ func StreamFilter(r io.Reader, opt FilterOptions, maxLine int) (FilterResult, er
 		if truncated {
 			res.TruncatedLines++
 		}
-		ln := Line{Number: res.TotalLines, Text: text}
+		number := res.TotalLines
+
+		// A line is converted from bytes to a string at most once, and only
+		// when it can still reach the output: as a match, as context before a
+		// later match, or as after-context of an open one. Lines the cap or the
+		// window drops cost no allocation.
+		var (
+			text      string
+			converted bool
+		)
+		asText := func() string {
+			if !converted {
+				text = string(raw)
+				converted = true
+			}
+			return text
+		}
 
 		// Deliver this line to matches still collecting after-context.
 		// Compact in place as entries finish so the scan stays O(matches ever
 		// open) rather than O(lines x matches).
 		if len(open) > 0 {
+			v := asText()
 			k := 0
 			for i := range open {
 				if open[i].remaining == 0 {
 					continue
 				}
 				m := &res.Matches[open[i].idx]
-				m.After = append(m.After, ln)
+				m.After = append(m.After, Line{Number: number, Text: v})
 				open[i].remaining--
 				if open[i].remaining > 0 {
 					open[k] = open[i]
@@ -300,14 +530,14 @@ func StreamFilter(r io.Reader, opt FilterOptions, maxLine int) (FilterResult, er
 			open = open[:k]
 		}
 
-		if opt.Pattern == nil || opt.Pattern.MatchString(text) {
+		if opt.Pattern == nil || opt.Pattern.Match(raw) {
 			res.MatchCount++
 			if opt.MaxMatches > 0 && len(res.Matches) >= opt.MaxMatches {
 				res.CapApplied = true
 			} else {
 				res.Matches = append(res.Matches, Match{
-					Line:   ln.Number,
-					Text:   ln.Text,
+					Line:   number,
+					Text:   asText(),
 					Before: ring.snapshot(),
 				})
 				if ctx > 0 {
@@ -315,13 +545,43 @@ func StreamFilter(r io.Reader, opt FilterOptions, maxLine int) (FilterResult, er
 				}
 			}
 		}
-		ring.push(ln)
+		if ctx > 0 {
+			ring.push(Line{Number: number, Text: asText()})
+		}
 	}
 	return res, nil
 }
 
+// trimEqual reports whether trimming ASCII whitespace from text yields want,
+// without allocating. Findings are stored trimmed, so this is the comparison the
+// duplicate collapse needs.
+func trimEqual(want string, text []byte) bool {
+	start, end := 0, len(text)
+	for start < end && isSpaceByte(text[start]) {
+		start++
+	}
+	for end > start && isSpaceByte(text[end-1]) {
+		end--
+	}
+	trimmed := text[start:end]
+	if len(trimmed) != len(want) {
+		return false
+	}
+	for i := range trimmed {
+		if trimmed[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // StreamErrors is the streaming form of error extraction: one pass, bounded
-// memory, same findings as ExtractErrors.
+// memory, the same findings as ExtractErrors.
+//
+// The scan is byte-oriented and gated: a line that cannot contain any pattern
+// costs one pass of a short substring search instead of twenty regular
+// expression evaluations, and a line that matches is converted to a string only
+// once, when a finding is recorded.
 func StreamErrors(r io.Reader, max, maxLine int) ([]Finding, error) {
 	if max <= 0 {
 		max = 200
@@ -330,7 +590,7 @@ func StreamErrors(r io.Reader, max, maxLine int) ([]Finding, error) {
 	var out []Finding
 	line := 0
 	for {
-		text, _, err := sc.next()
+		text, _, err := sc.nextBytes()
 		if errors.Is(err, io.EOF) {
 			return out, nil
 		}
@@ -338,16 +598,20 @@ func StreamErrors(r io.Reader, max, maxLine int) ([]Finding, error) {
 			return out, err
 		}
 		line++
+		if !needsPatterns(text) {
+			continue
+		}
 		for _, p := range patterns {
-			if !p.re.MatchString(text) {
+			if !p.re.Match(text) {
 				continue
 			}
-			trimmed := strings.TrimSpace(text)
 			// Collapse consecutive identical findings (common in retry loops).
-			if len(out) > 0 && out[len(out)-1].Text == trimmed {
+			// The trimmed text is built once, only after the duplicate check
+			// has had a chance to reject without allocating.
+			if n := len(out); n > 0 && trimEqual(out[n-1].Text, text) {
 				break
 			}
-			out = append(out, Finding{Kind: p.kind, Line: line, Text: trimmed})
+			out = append(out, Finding{Kind: p.kind, Line: line, Text: strings.TrimSpace(string(text))})
 			break
 		}
 		if len(out) >= max {

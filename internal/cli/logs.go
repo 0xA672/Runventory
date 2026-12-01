@@ -96,7 +96,11 @@ func (a *App) printRawLog(opt Options, res retrieval.JobResult) {
 			return
 		}
 		a.reportLongLines(res, fr.TruncatedLines)
-		if fr.MatchCount > opt.Limit {
+		// The cap only allows a "fits entirely" decision while the file is
+		// proven to hold nothing past what was scanned. That is certain once
+		// the scan consumed the whole file; otherwise a line-counting scan
+		// cannot distinguish "exactly at the cap" from "more lines follow".
+		if fr.MatchCount > opt.Limit || (fr.MatchCount == opt.Limit && !a.consumeRest(f, res.Job.Name)) {
 			for _, m := range fr.Matches {
 				fmt.Fprintln(a.Stdout, m.Text)
 			}
@@ -136,6 +140,28 @@ func (l *lastByteWriter) Write(p []byte) (int, error) {
 		l.n += int64(n)
 	}
 	return n, err
+}
+
+// consumeRest drains f to EOF and reports whether it was already at EOF. A
+// caller that stopped scanning a log at a cap uses it to tell "there was
+// nothing beyond the cap" from "the cap hid more lines" without re-reading what
+// the scan already consumed.
+func (a *App) consumeRest(f *os.File, jobName string) bool {
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := f.Read(buf)
+		if n > 0 {
+			// At least one byte past the cap: there is more log to show.
+			return false
+		}
+		if err == io.EOF {
+			return true
+		}
+		if err != nil {
+			a.errorf("rnv: cannot read log for %s: %v", jobName, err)
+			return false
+		}
+	}
 }
 
 func (a *App) printMatches(opt Options, res retrieval.JobResult) {

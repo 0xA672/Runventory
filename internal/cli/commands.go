@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/0xA672/rnv/internal/cache"
 	"github.com/0xA672/rnv/internal/discovery"
@@ -188,24 +189,49 @@ func (a *App) printLogTail(logPath string, n int) {
 	}
 }
 
+// findingsConcurrency bounds how many logs are scanned at once. Scanning is
+// I/O- and CPU-bound per log but independent across logs, so the per-job limit
+// matters far less than not serializing a large run.
+const findingsConcurrency = 4
+
 // extractFindings streams retrieved logs and extracts heuristic error lines.
+// Jobs are scanned concurrently: each log is independent and a run can hold
+// dozens of multi-megabyte logs, so a serial scan is pure added latency.
 func (a *App) extractFindings(resolved discovery.Resolved, results []retrieval.JobResult) map[int64][]inspection.Finding {
 	out := make(map[int64][]inspection.Finding, len(results))
+	type findingResult = struct {
+		jobID int64
+		fs    []inspection.Finding
+	}
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		sem = make(chan struct{}, findingsConcurrency)
+	)
 	for _, res := range results {
 		if !res.State.Retrieved() || res.Path == "" {
 			continue
 		}
-		f, err := os.Open(res.Path)
-		if err != nil {
-			continue
-		}
-		fs, err := inspection.StreamErrors(f, 50, inspection.DefaultMaxLineBytes)
-		f.Close()
-		if err != nil || len(fs) == 0 {
-			continue
-		}
-		out[res.Job.ID] = fs
+		wg.Add(1)
+		go func(res retrieval.JobResult) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			f, err := os.Open(res.Path)
+			if err != nil {
+				return
+			}
+			fs, err := inspection.StreamErrors(f, 50, inspection.DefaultMaxLineBytes)
+			f.Close()
+			if err != nil || len(fs) == 0 {
+				return
+			}
+			mu.Lock()
+			out[res.Job.ID] = fs
+			mu.Unlock()
+		}(res)
 	}
+	wg.Wait()
 	return out
 }
 

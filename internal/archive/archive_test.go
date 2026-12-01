@@ -354,3 +354,47 @@ func TestExtractToRejectsForgedTotalSize(t *testing.T) {
 		t.Fatalf("wrote %d bytes past the total cap", buf.Len())
 	}
 }
+
+// Two entries that each exactly fill the per-file cap must still be joined by
+// one newline: the separator is not part of either entry's budget.
+func TestExtractToSeparatorNotChargedToEntryCap(t *testing.T) {
+	cap := 4
+	path := writeZip(t, func(zw *zip.Writer) {
+		addFile(t, zw, "1_a.txt", []byte("aaaa"), 0)
+		addFile(t, zw, "2_b.txt", []byte("bbbb"), 0)
+	})
+	var buf bytes.Buffer
+	stats, err := ExtractTo(&buf, path, Limits{MaxEntries: 4, MaxFileBytes: int64(cap), MaxTotalBytes: 1024})
+	if err != nil {
+		t.Fatalf("err = %v, want nil (the separator is not entry content)", err)
+	}
+	if got, want := buf.String(), "aaaa\nbbbb"; got != want {
+		t.Fatalf("joined = %q, want %q", got, want)
+	}
+	if want := int64(8); stats.Bytes != want {
+		t.Fatalf("stats.Bytes = %d, want %d (separators excluded)", stats.Bytes, want)
+	}
+}
+
+// The separator budget is bounded too: even a hostile archive whose every
+// entry is followed by a separator can never write more than the total cap
+// plus one separator per entry into the destination.
+func TestExtractToSeparatorBudgetBounded(t *testing.T) {
+	var entries []rawZipEntry
+	for i := 0; i < 8; i++ {
+		entries = append(entries, rawZipEntry{
+			name:     fmt.Sprintf("%d_job.txt", i+1),
+			declared: 1,
+			data:     []byte("a"),
+		})
+	}
+	path := writeRawZip(t, entries)
+	var buf bytes.Buffer
+	_, err := ExtractTo(&buf, path, Limits{MaxEntries: 8, MaxFileBytes: 16, MaxTotalBytes: 8})
+	if err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if limit := 8 + 8; buf.Len() > limit {
+		t.Fatalf("wrote %d bytes, over the %d bound", buf.Len(), limit)
+	}
+}

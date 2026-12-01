@@ -670,3 +670,59 @@ func TestExitCodeForAmbiguousSelection(t *testing.T) {
 		t.Fatalf("ambiguous repo exit = %d, want %d", got, ExitUsage)
 	}
 }
+
+// A log that is exactly as long as --limit must not be reported as truncated:
+// nothing was omitted. The scan stops after the cap-th line without knowing
+// whether more follows, so the decision needs the remainder of the file.
+func TestLimitExactlyAtFileLengthIsNotTruncated(t *testing.T) {
+	e := newTestEnv(t)
+	e.gh.logs[2] = "one\ntwo\n"
+	code, out, errOut := e.run("logs", "--job", "test-windows", "--limit", "2")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	if got := strings.Count(strings.TrimSpace(out), "\n") + 1; got != 2 {
+		t.Fatalf("printed %d lines, want 2:\n%s", got, out)
+	}
+	if strings.Contains(errOut, "truncated") {
+		t.Fatalf("a log exactly as long as --limit was reported truncated: %s", errOut)
+	}
+}
+
+// A trailing newline on the cap-th line is still exactly the cap, not one more
+// line: the truncation decision must not be fooled by the file's last byte.
+func TestLimitAtFileLengthWithTrailingNewline(t *testing.T) {
+	e := newTestEnv(t)
+	e.gh.logs[2] = "one\ntwo\n\n"
+	code, _, errOut := e.run("logs", "--job", "test-windows", "--limit", "3")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	if strings.Contains(errOut, "truncated") {
+		t.Fatalf("3 lines with --limit 3 reported truncated: %s", errOut)
+	}
+}
+
+// `show --no-logs` on a run without jobs asks for metadata only, and there is
+// none: that is a complete (empty) listing rather than a failed retrieval.
+// Without --no-logs the same run expected logs, so it is unavailable.
+func TestNoLogsOnRunWithoutJobsIsNotAFailure(t *testing.T) {
+	e := newTestEnv(t)
+	e.gh.jobs = nil
+	code, _, errOut := e.run("--no-logs")
+	if code != ExitOK {
+		t.Fatalf("show --no-logs exit = %d, want 0 (stderr: %s)", code, errOut)
+	}
+	code, _, _ = e.run()
+	if code != ExitUnavailable {
+		t.Fatalf("show exit = %d, want %d", code, ExitUnavailable)
+	}
+}
+
+// --no-logs is meaningful only for show: jobs never retrieves logs, so passing
+// it there would be silently ignored.
+func TestNoLogsRejectedForJobs(t *testing.T) {
+	if _, err := ParseArgs([]string{"jobs", "--no-logs"}); err == nil {
+		t.Fatal("--no-logs was accepted for jobs, which never retrieves logs")
+	}
+}

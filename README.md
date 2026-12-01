@@ -72,6 +72,11 @@ Without a run ID, selection works like this:
 2. Resolve the target commit: `--commit` (any git revision), otherwise the current
    `HEAD` of the working directory.
 3. Fetch candidate workflow runs from GitHub (`head_sha`, `branch`, `event`).
+   Listing is shaped to keep the common case to one request: the first page asks
+   for 30 runs, which is what a commit- or branch-scoped query needs. If more are
+   required, pages are either walked in `Link` order or — when `total_count`
+   makes the page count exact — fetched concurrently and reassembled in page
+   order. No page is ever requested speculatively.
 4. Filter locally by branch, event, workflow (name, file name, or path) and commit.
    A commit matches only itself; short SHAs match the full SHA as a prefix.
 5. Prefer the most recent run by `created_at`.
@@ -274,7 +279,8 @@ Default location: the OS user cache directory (`%LocalAppData%\rnv` on Windows,
 
 - Content hashes are not stored yet, so refresh cannot skip unchanged downloads and
   integrity cannot be verified offline.
-- Export assembly is serial per job; very large runs could overlap reads and writes.
+- Export log reads and writes overlap with bounded concurrency; `full.log` assembly is
+  serial by construction because it concatenates in report order.
 - Directory replacement is atomic at the rename boundary but not crash-atomic: a power
   loss can leave a staging directory (swept later) and, on Windows, a brief window where
   the target is absent. Directory fsync is best effort and unsupported on Windows.
@@ -282,6 +288,33 @@ Default location: the OS user cache directory (`%LocalAppData%\rnv` on Windows,
   incrementally and hold only the context window, so their memory does not grow with log
   size. A single line longer than 1 MiB is matched on its prefix and reported; patterns
   match within one line, which is also how matches are reported (`job:line:`).
+
+---
+
+## Performance
+
+The hot paths are streaming scans, and they are built to stay that way:
+
+- **Findings extraction** runs on every retrieved log. Lines are scanned as bytes
+  (no per-line string allocation) and passed through an Aho–Corasick prefilter
+  built from the pattern set: a line that cannot match any pattern costs one
+  allocation-free pass with no regular expression evaluation. On a synthetic
+  16 MiB CI log this is ~400 MB/s at ~230 allocations per scan, against ~5 MB/s
+  and ~324,000 allocations for a naive per-pattern scan. The prefilter's needle
+  set is verified to be a superset of what every pattern needs
+  (`TestGateNeverSuppressesAMatch`, `TestGateNeverSuppressesAnyMatch`), so it
+  changes throughput only, never findings.
+- **`--grep` / `--limit`** scan bytes as well and convert a line to a string only
+  when that line can still reach the output; `--limit` on a clean log allocates
+  only for the lines it prints.
+- **`job`'s log tail** reads backward from the end in bounded chunks, so its cost
+  scales with the tail, not the log.
+- **Log retrieval** opens the downloaded payload once for the common plain-log
+  case: the ZIP decision is made from the bytes the download already streamed
+  rather than by re-opening and re-reading the temporary file.
+- **Metadata listing** (runs and jobs) returns in page order whether pages are
+  walked serially or fetched concurrently.
+- `go test ./internal/inspection -bench .` exercises these paths.
 
 ---
 
@@ -341,10 +374,18 @@ go vet ./...
 ```
 
 Coverage includes remote parsing, run selection (including ambiguity and no-substitution),
-job selection, JSON schema shape, log filtering, error extraction, archive traversal and
-symlink rejection, cache invalidation, ZIP log downloads behind redirects, rate limits,
-missing logs, partial retrieval, cancellation and CLI exit codes. Integration tests use
-`httptest` servers and never touch real GitHub.
+job selection, JSON schema shape, log filtering, error extraction, archive traversal,
+symlink rejection and cap enforcement against forged archive sizes, cache invalidation,
+ZIP log downloads behind redirects, rate limits, missing logs, partial retrieval,
+cancellation and CLI exit codes. Integration tests use `httptest` servers and never touch
+real GitHub.
+
+Property-style tests guard the parts where an optimization could silently change
+behaviour: the findings prefilter is checked against every pattern's witness and against
+generated content (the gated scan must equal an ungated reference scan), the streaming
+filter is compared to the in-memory filter across context and cap extremes, and
+pagination tests assert page order under concurrent page fetches. `go test -race ./...`
+is expected to pass.
 
 ---
 

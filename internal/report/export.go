@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -254,6 +255,10 @@ func writeDir(r *Report, opt ExportOptions) (ExportSummary, error) {
 	summary.Files = append(summary.Files, "metadata.json")
 	summary.Bytes += int64(len(meta))
 
+	// Everything is in the staging directory: flush it so the rename publishes
+	// complete entries, not just a complete directory.
+	fsutil.SyncDir(jobsDir)
+	fsutil.SyncDir(tmp)
 	if err := commitDir(tmp, target); err != nil {
 		return ExportSummary{}, err
 	}
@@ -405,7 +410,7 @@ func uniqueSlugs(jobs []Job) map[int64]string {
 			}
 			for {
 				next[base]++
-				candidate := fmt.Sprintf("%s-%d", base, next[base])
+				candidate := suffixedName(base, next[base])
 				if _, clash := used[candidate]; !clash {
 					name = candidate
 					break
@@ -416,6 +421,33 @@ func uniqueSlugs(jobs []Job) map[int64]string {
 		out[j.ID] = name
 	}
 	return out
+}
+
+// suffixedName appends "-<n>" to base without letting the result exceed the
+// slug cap, so a long duplicate name cannot produce a file name that a
+// cap-abiding filesystem or archive would reject. The suffix is what makes the
+// name unique, so bytes are taken from the base rather than dropped from the
+// suffix.
+func suffixedName(base string, n int) string {
+	suffix := "-" + strconv.Itoa(n)
+	if len(base)+len(suffix) <= maxSlugBytes {
+		return base + suffix
+	}
+	keep := maxSlugBytes - len(suffix)
+	if keep < 0 {
+		// Pathological: the suffix alone exceeds the cap. Keep the suffix, since
+		// dropping it would guarantee a collision.
+		return suffix[1:]
+	}
+	cut := base[:keep]
+	for len(cut) > 0 {
+		if r, size := utf8.DecodeLastRuneInString(cut); r != utf8.RuneError || size > 1 {
+			break
+		}
+		cut = cut[:len(cut)-1]
+	}
+	cut = strings.TrimRight(cut, "-.")
+	return cut + suffix
 }
 
 // Slug converts a job name into a safe file name.
@@ -447,11 +479,21 @@ func Slug(name string) string {
 	}
 	if len(s) > maxSlugBytes {
 		s = s[:maxSlugBytes]
-		// Do not split a UTF-8 rune.
-		for len(s) > 0 && !utf8.RuneStart(s[len(s)]) {
+		// The cut can land inside a rune. DecodeLastRuneInString reports an
+		// incomplete trailing sequence as RuneError with size 1, so dropping
+		// those bytes (at most UTFMax-1 of them) restores valid UTF-8 without
+		// ever indexing past the end of s. A genuine U+FFFD decodes with
+		// size 3 and is preserved.
+		for len(s) > 0 {
+			if r, size := utf8.DecodeLastRuneInString(s); r != utf8.RuneError || size > 1 {
+				break
+			}
 			s = s[:len(s)-1]
 		}
 		s = strings.TrimRight(s, "-.")
+		if strings.Trim(s, ".") == "" {
+			return ""
+		}
 	}
 	// Windows reserves device names (CON, NUL, COM1, ...) with or without an
 	// extension, so a job named "con" must not become jobs/con.log.

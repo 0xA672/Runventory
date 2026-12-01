@@ -1,0 +1,559 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/runventory/rnv/internal/github"
+)
+
+// ghServer is a fake GitHub Actions API.
+type ghServer struct {
+	mu           sync.Mutex
+	runs         []github.Run
+	jobs         []github.Job
+	logs         map[int64]string
+	missingLogs  map[int64]bool
+	unauthorized bool
+}
+
+func (g *ghServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.unauthorized {
+		w.WriteHeader(http.StatusUnauthorized)
+		io.WriteString(w, `{"message":"Bad credentials"}`)
+		return
+	}
+	path := r.URL.Path
+	writeJSON := func(v any) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(v)
+	}
+	switch {
+	case strings.HasSuffix(path, "/actions/runs"):
+		writeJSON(map[string]any{"total_count": len(g.runs), "workflow_runs": g.runs})
+	case strings.HasSuffix(path, "/jobs"):
+		writeJSON(map[string]any{"total_count": len(g.jobs), "jobs": g.jobs})
+	case strings.Contains(path, "/actions/jobs/") && strings.HasSuffix(path, "/logs"):
+		id := idBeforeLogs(path)
+		if g.missingLogs[id] {
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"message":"Not Found"}`)
+			return
+		}
+		io.WriteString(w, g.logs[id])
+	case strings.HasPrefix(path, "/repos/") && strings.Contains(path, "/actions/runs/"):
+		id := lastNumericSegment(path)
+		for _, run := range g.runs {
+			if run.ID == id {
+				writeJSON(run)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+		io.WriteString(w, `{"message":"Not Found"}`)
+	default:
+		w.WriteHeader(http.StatusNotFound)
+		io.WriteString(w, `{"message":"Not Found"}`)
+	}
+}
+
+func idBeforeLogs(path string) int64 {
+	parts := strings.Split(strings.TrimSuffix(path, "/logs"), "/")
+	id, _ := strconv.ParseInt(parts[len(parts)-1], 10, 64)
+	return id
+}
+
+func lastNumericSegment(path string) int64 {
+	parts := strings.Split(strings.TrimSuffix(path, "/"), "/")
+	id, _ := strconv.ParseInt(parts[len(parts)-1], 10, 64)
+	return id
+}
+
+func newGHServer() *ghServer {
+	created := func(day int) time.Time { return time.Date(2026, 1, day, 10, 0, 0, 0, time.UTC) }
+	return &ghServer{
+		runs: []github.Run{
+			{
+				ID: 100, RunNumber: 100, Attempt: 1, WorkflowID: 9, Name: "CI",
+				Path: ".github/workflows/ci.yml", HeadSHA: "abcdef1234567890",
+				HeadBranch: "main", Event: "push", Status: "completed",
+				Conclusion: "success", CreatedAt: created(1),
+			},
+			{
+				ID: 101, RunNumber: 101, Attempt: 1, WorkflowID: 9, Name: "CI",
+				Path: ".github/workflows/ci.yml", HeadSHA: "abcdef1234567890",
+				HeadBranch: "main", Event: "push", Status: "completed",
+				Conclusion: "failure", CreatedAt: created(2),
+			},
+		},
+		jobs: []github.Job{
+			{ID: 1, Name: "test-linux", Status: "completed", Conclusion: "success"},
+			{ID: 2, Name: "test-windows", Status: "completed", Conclusion: "failure",
+				Steps: []github.Step{
+					{Number: 1, Name: "Set up job", Status: "completed", Conclusion: "success"},
+					{Number: 2, Name: "Run tests", Status: "completed", Conclusion: "failure"},
+				}},
+			{ID: 3, Name: "deploy", Status: "completed", Conclusion: "skipped"},
+		},
+		logs: map[int64]string{
+			1: "linux ok\nall tests passed\n",
+			2: "step 1\nsome error: boom\nstep 3\n",
+			3: "",
+		},
+		missingLogs: map[int64]bool{},
+	}
+}
+
+func fakeGitRunner(t *testing.T) func(context.Context, string, ...string) (string, error) {
+	t.Helper()
+	return func(_ context.Context, _ string, args ...string) (string, error) {
+		switch strings.Join(args, " ") {
+		case "remote -v":
+			return "origin\thttps://github.com/owner/repo.git (fetch)\norigin\thttps://github.com/owner/repo.git (push)\n", nil
+		case "rev-parse --abbrev-ref HEAD":
+			return "main\n", nil
+		case "rev-parse HEAD":
+			return "abcdef1234567890\n", nil
+		}
+		if strings.HasPrefix(strings.Join(args, " "), "rev-parse --verify") {
+			return "abcdef1234567890\n", nil
+		}
+		return "", errors.New("unexpected git call: " + strings.Join(args, " "))
+	}
+}
+
+type testEnv struct {
+	t        *testing.T
+	gh       *ghServer
+	srv      *httptest.Server
+	cacheDir string
+	workDir  string
+}
+
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("GITHUB_TOKEN", "")
+	gh := newGHServer()
+	srv := httptest.NewServer(gh)
+	t.Cleanup(srv.Close)
+	dir := t.TempDir()
+	return &testEnv{t: t, gh: gh, srv: srv, cacheDir: filepath.Join(dir, "cache"), workDir: dir}
+}
+
+// run executes rnv with the base flags and returns exit code, stdout, stderr.
+func (e *testEnv) run(args ...string) (int, string, string) {
+	e.t.Helper()
+	full := append([]string{"--base-url", e.srv.URL, "--cache-dir", e.cacheDir, "--no-color"}, args...)
+	var out, errOut bytes.Buffer
+	app := New(&out, &errOut)
+	app.Getwd = func() (string, error) { return e.workDir, nil }
+	app.GitRunner = fakeGitRunner(e.t)
+	app.IsTerminal = func(io.Writer) bool { return false }
+	app.Now = func() time.Time { return time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC) }
+	app.TokenRunner = func(context.Context, string, ...string) (string, error) {
+		return "", errors.New("gh unavailable")
+	}
+	code := app.RunContext(context.Background(), full)
+	return code, out.String(), errOut.String()
+}
+
+func TestShowDefault(t *testing.T) {
+	e := newTestEnv(t)
+	code, out, errOut := e.run()
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	for _, want := range []string{
+		"Runventory", "Repository:", "owner/repo", "Workflow:", "CI",
+		"FAIL", "test-windows", "Run tests", "3 / 3 available jobs retrieved",
+		"rnv logs --failed", "rnv export",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in output:\n%s\nstderr:\n%s", want, out, errOut)
+		}
+	}
+	// Default run selection picks the most recent run (101, failure).
+	if !strings.Contains(out, "#101") {
+		t.Fatalf("expected run #101 in:\n%s", out)
+	}
+	if strings.Contains(errOut, "incomplete") {
+		t.Fatalf("unexpected incomplete retrieval: %s", errOut)
+	}
+}
+
+func TestShowJSON(t *testing.T) {
+	e := newTestEnv(t)
+	code, out, errOut := e.run("--format", "json")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	var doc struct {
+		SchemaVersion int    `json:"schema_version"`
+		Repository    string `json:"repository"`
+		RunID         int64  `json:"run_id"`
+		Attempt       int    `json:"attempt"`
+		Retrieval     struct {
+			Status string `json:"status"`
+		} `json:"retrieval"`
+		Jobs []struct {
+			Name      string `json:"name"`
+			LogStatus string `json:"log_status"`
+		} `json:"jobs"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, out)
+	}
+	if doc.SchemaVersion != 1 || doc.Repository != "owner/repo" || doc.RunID != 101 {
+		t.Fatalf("doc = %#v", doc)
+	}
+	if doc.Retrieval.Status != "complete" || len(doc.Jobs) != 3 {
+		t.Fatalf("retrieval = %#v jobs = %d", doc.Retrieval, len(doc.Jobs))
+	}
+}
+
+func TestShowLLM(t *testing.T) {
+	e := newTestEnv(t)
+	code, out, errOut := e.run("--format", "llm")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	for _, want := range []string{"# CI run evidence", "## Identity", "## Conclusion", "## Retrieval completeness", "source:"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestLogsFailedOnly(t *testing.T) {
+	e := newTestEnv(t)
+	code, out, errOut := e.run("logs", "--failed")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	if !strings.Contains(out, "error: boom") {
+		t.Fatalf("failed log content missing:\n%s", out)
+	}
+	if strings.Contains(out, "linux ok") {
+		t.Fatalf("passing job log leaked into --failed output:\n%s", out)
+	}
+}
+
+func TestLogsGrepWithContext(t *testing.T) {
+	e := newTestEnv(t)
+	code, out, errOut := e.run("logs", "--grep", "error", "--context", "1")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	for _, want := range []string{"test-windows:2: some error: boom", "test-windows:1- step 1", "test-windows:3- step 3"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestExportDirectory(t *testing.T) {
+	e := newTestEnv(t)
+	target := filepath.Join(e.workDir, "ci-report")
+	code, out, errOut := e.run("export", "-o", target)
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	if !strings.Contains(out, "Exported 3 job logs") {
+		t.Fatalf("summary missing:\n%s", out)
+	}
+	for _, name := range []string{"summary.md", "metadata.json", "full.log", "jobs/test-linux.log", "jobs/test-windows.log", "jobs/deploy.log"} {
+		if _, err := os.Stat(filepath.Join(target, filepath.FromSlash(name))); err != nil {
+			t.Fatalf("missing %s: %v", name, err)
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(target, "jobs", "test-windows.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != e.gh.logs[2] {
+		t.Fatalf("log not preserved verbatim: %q", raw)
+	}
+	meta, err := os.ReadFile(filepath.Join(target, "metadata.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(meta), `"log_file": "jobs/test-windows.log"`) {
+		t.Fatalf("metadata missing log_file:\n%s", meta)
+	}
+	// Re-exporting without --force must be refused.
+	code, _, errOut = e.run("export", "-o", target)
+	if code != ExitFailure || !strings.Contains(errOut, "already exists") {
+		t.Fatalf("expected refusal, code=%d stderr=%s", code, errOut)
+	}
+	code, _, errOut = e.run("export", "-o", target, "--force")
+	if code != ExitOK {
+		t.Fatalf("force export failed: %d %s", code, errOut)
+	}
+}
+
+func TestExportFailedOnly(t *testing.T) {
+	e := newTestEnv(t)
+	target := filepath.Join(e.workDir, "failure-report")
+	code, _, errOut := e.run("export", "--failed", "-o", target)
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	entries, err := os.ReadDir(filepath.Join(target, "jobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "test-windows.log" {
+		t.Fatalf("jobs dir = %#v", entries)
+	}
+}
+
+func TestExportSingleJobFile(t *testing.T) {
+	e := newTestEnv(t)
+	target := filepath.Join(e.workDir, "windows.log")
+	code, _, errOut := e.run("export", "--job", "test-windows", "-o", target)
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != e.gh.logs[2] {
+		t.Fatalf("single job export = %q", data)
+	}
+}
+
+func TestIncompleteRetrievalExitCode(t *testing.T) {
+	e := newTestEnv(t)
+	e.gh.missingLogs[2] = true
+	code, out, errOut := e.run()
+	if code != ExitIncomplete {
+		t.Fatalf("exit = %d, want %d (stderr %s)", code, ExitIncomplete, errOut)
+	}
+	if !strings.Contains(errOut, "incomplete retrieval") {
+		t.Fatalf("stderr = %s", errOut)
+	}
+	if !strings.Contains(out, "test-windows") {
+		t.Fatalf("summary missing job: %s", out)
+	}
+}
+
+func TestCheckModeExitCode(t *testing.T) {
+	e := newTestEnv(t)
+	code, _, errOut := e.run("--check")
+	if code != ExitFailure {
+		t.Fatalf("exit = %d, want %d (stderr %s)", code, ExitFailure, errOut)
+	}
+	if !strings.Contains(errOut, "--check") {
+		t.Fatalf("stderr = %s", errOut)
+	}
+}
+
+func TestCheckModeSuccess(t *testing.T) {
+	e := newTestEnv(t)
+	e.gh.runs = e.gh.runs[:1] // only the successful run
+	code, _, errOut := e.run("100", "--check")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+}
+
+func TestAuthFailureExitCode(t *testing.T) {
+	e := newTestEnv(t)
+	e.gh.unauthorized = true
+	code, _, errOut := e.run()
+	if code != ExitAuth {
+		t.Fatalf("exit = %d, want %d (stderr %s)", code, ExitAuth, errOut)
+	}
+	if !strings.Contains(errOut, "authentication") {
+		t.Fatalf("stderr = %s", errOut)
+	}
+}
+
+func TestUsageErrors(t *testing.T) {
+	e := newTestEnv(t)
+	cases := [][]string{
+		{"--bogus"},
+		{"job"},
+		{"--format", "xml"},
+		{"--context", "-1"},
+		{"cache", "bogus"},
+		{"logs", "unexpected"},
+	}
+	for _, args := range cases {
+		code, _, errOut := e.run(args...)
+		if code != ExitUsage {
+			t.Fatalf("%v: exit = %d, want %d (stderr %s)", args, code, ExitUsage, errOut)
+		}
+	}
+}
+
+func TestJobsCommand(t *testing.T) {
+	e := newTestEnv(t)
+	code, out, errOut := e.run("jobs")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	for _, want := range []string{"Run #101", "test-linux", "test-windows", "failed steps: Run tests", "1 passed, 1 failed, 1 skipped"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestJobsJSON(t *testing.T) {
+	e := newTestEnv(t)
+	code, out, errOut := e.run("jobs", "--format", "json")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	var jobs []map[string]any
+	if err := json.Unmarshal([]byte(out), &jobs); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if len(jobs) != 3 {
+		t.Fatalf("jobs = %d", len(jobs))
+	}
+}
+
+func TestJobCommand(t *testing.T) {
+	e := newTestEnv(t)
+	code, out, errOut := e.run("job", "test-windows")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	for _, want := range []string{"Job: test-windows", "Steps", "Run tests", "Findings", "Log tail"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestUnknownJobExitCode(t *testing.T) {
+	e := newTestEnv(t)
+	code, _, errOut := e.run("job", "nope")
+	if code != ExitUnavailable {
+		t.Fatalf("exit = %d, want %d (stderr %s)", code, ExitUnavailable, errOut)
+	}
+	if !strings.Contains(errOut, "available jobs") {
+		t.Fatalf("stderr = %s", errOut)
+	}
+}
+
+func TestNoRunsExitCode(t *testing.T) {
+	e := newTestEnv(t)
+	e.gh.runs = nil
+	code, _, errOut := e.run()
+	if code != ExitUnavailable {
+		t.Fatalf("exit = %d, want %d (stderr %s)", code, ExitUnavailable, errOut)
+	}
+	if !strings.Contains(errOut, "no workflow run") {
+		t.Fatalf("stderr = %s", errOut)
+	}
+}
+
+func TestExplicitRunID(t *testing.T) {
+	e := newTestEnv(t)
+	code, out, errOut := e.run("100", "--format", "json")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	if !strings.Contains(out, `"run_id": 100`) {
+		t.Fatalf("expected run 100 in:\n%s", out)
+	}
+}
+
+func TestCacheInfoAndClear(t *testing.T) {
+	e := newTestEnv(t)
+	if code, _, errOut := e.run(); code != ExitOK {
+		t.Fatalf("warm-up run failed: %d %s", code, errOut)
+	}
+	code, out, errOut := e.run("cache", "info")
+	if code != ExitOK {
+		t.Fatalf("cache info exit = %d, stderr = %s", code, errOut)
+	}
+	if !strings.Contains(out, "cache:") || !strings.Contains(out, "runs:") {
+		t.Fatalf("cache info output:\n%s", out)
+	}
+	code, out, errOut = e.run("cache", "clear")
+	if code != ExitOK || !strings.Contains(out, "cleared cache") {
+		t.Fatalf("cache clear: %d %q %s", code, out, errOut)
+	}
+}
+
+func TestSecondRunUsesCache(t *testing.T) {
+	e := newTestEnv(t)
+	if code, _, errOut := e.run(); code != ExitOK {
+		t.Fatalf("first run failed: %d %s", code, errOut)
+	}
+	e.gh.mu.Lock()
+	e.gh.logs[1] = "CHANGED\n"
+	e.gh.mu.Unlock()
+	code, out, _ := e.run()
+	if code != ExitOK {
+		t.Fatalf("second run failed: %d", code)
+	}
+	if strings.Contains(out, "CHANGED") {
+		t.Fatal("cached log was not reused")
+	}
+	// --refresh re-downloads.
+	code, out, _ = e.run("--refresh")
+	if code != ExitOK {
+		t.Fatalf("refresh run failed: %d", code)
+	}
+	code, out, _ = e.run("logs", "--job", "test-linux", "--refresh")
+	if code != ExitOK || !strings.Contains(out, "CHANGED") {
+		t.Fatalf("refresh did not re-download: %d\n%s", code, out)
+	}
+}
+
+func TestNoLogsFlagSkipsRetrieval(t *testing.T) {
+	e := newTestEnv(t)
+	code, out, errOut := e.run("--no-logs")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	if strings.Contains(out, "available jobs retrieved") {
+		t.Fatalf("retrieval section should be omitted:\n%s", out)
+	}
+}
+
+func TestTruncationIsReported(t *testing.T) {
+	e := newTestEnv(t)
+	code, out, errOut := e.run("logs", "--job", "test-windows", "--limit", "2")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	if strings.Count(strings.TrimSpace(out), "\n") != 1 {
+		t.Fatalf("expected 2 lines, got:\n%s", out)
+	}
+	if !strings.Contains(errOut, "truncated") || !strings.Contains(errOut, "full log") {
+		t.Fatalf("truncation not reported: %s", errOut)
+	}
+}
+
+func TestPlainFlagDisablesColor(t *testing.T) {
+	e := newTestEnv(t)
+	code, out, _ := e.run("--plain")
+	if code != ExitOK {
+		t.Fatalf("exit = %d", code)
+	}
+	if strings.Contains(out, "\x1b[") {
+		t.Fatalf("ANSI escape emitted with --plain:\n%q", out)
+	}
+}

@@ -1,0 +1,430 @@
+package cli
+
+import (
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Version is the tool version reported by --version.
+const Version = "0.1.0"
+
+// Options is the parsed command line.
+type Options struct {
+	Command    string
+	Positional []string
+
+	RunID   int64
+	Attempt int
+
+	Repo     string
+	Branch   string
+	Commit   string
+	Workflow string
+	Event    string
+
+	Failed bool
+	Job    string
+
+	Grep         string
+	GrepRe       *regexp.Regexp
+	ContextLines int
+	Limit        int
+
+	Stdout bool
+	NoLogs bool
+
+	Format string
+	Out    string
+	Force  bool
+
+	Refresh  bool
+	Check    bool
+	NoColor  bool
+	Plain    bool
+	Verbose  bool
+	Help     bool
+	ShowVer  bool
+	Timeout  time.Duration
+	CacheDir string
+	Token    string
+	BaseURL  string
+
+	Concurrency int
+	MaxLogBytes int64
+}
+
+var boolFlags = map[string]bool{
+	"failed":   true,
+	"refresh":  true,
+	"force":    true,
+	"stdout":   true,
+	"no-color": true,
+	"plain":    true,
+	"no-logs":  true,
+	"check":    true,
+	"verbose":  true,
+	"help":     true,
+	"version":  true,
+}
+
+var valueFlags = map[string]bool{
+	"repo":          true,
+	"branch":        true,
+	"commit":        true,
+	"workflow":      true,
+	"event":         true,
+	"job":           true,
+	"grep":          true,
+	"context":       true,
+	"limit":         true,
+	"attempt":       true,
+	"format":        true,
+	"out":           true,
+	"output":        true,
+	"timeout":       true,
+	"cache-dir":     true,
+	"token":         true,
+	"base-url":      true,
+	"concurrency":   true,
+	"max-log-bytes": true,
+}
+
+var commands = map[string]bool{
+	"show":   true,
+	"jobs":   true,
+	"job":    true,
+	"logs":   true,
+	"export": true,
+	"cache":  true,
+}
+
+// ParseArgs parses command-line arguments. Flags and positionals may be
+// interleaved; "--" ends flag parsing.
+func ParseArgs(args []string) (Options, error) {
+	opt := Options{
+		Timeout:     120 * time.Second,
+		Concurrency: 4,
+		MaxLogBytes: 256 << 20,
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			opt.Positional = append(opt.Positional, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "--") {
+			name := strings.TrimPrefix(a, "--")
+			val := ""
+			hasVal := false
+			if eq := strings.IndexByte(name, '='); eq >= 0 {
+				name, val, hasVal = name[:eq], name[eq+1:], true
+			}
+			switch {
+			case boolFlags[name]:
+				b := true
+				if hasVal {
+					parsed, err := strconv.ParseBool(val)
+					if err != nil {
+						return opt, fmt.Errorf("flag --%s expects true or false, got %q", name, val)
+					}
+					b = parsed
+				}
+				if err := setBool(&opt, name, b); err != nil {
+					return opt, err
+				}
+			case valueFlags[name]:
+				if !hasVal {
+					if i+1 >= len(args) {
+						return opt, fmt.Errorf("flag --%s needs a value", name)
+					}
+					i++
+					val = args[i]
+				}
+				if err := setValue(&opt, name, val); err != nil {
+					return opt, err
+				}
+			default:
+				return opt, fmt.Errorf("unknown flag --%s", name)
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			switch {
+			case a == "-h":
+				opt.Help = true
+			case a == "-o":
+				if i+1 >= len(args) {
+					return opt, fmt.Errorf("flag -o needs a value")
+				}
+				i++
+				opt.Out = args[i]
+			case strings.HasPrefix(a, "-o="):
+				opt.Out = strings.TrimPrefix(a, "-o=")
+			default:
+				return opt, fmt.Errorf("unknown flag %s", a)
+			}
+			continue
+		}
+		if commands[a] && opt.Command == "" {
+			opt.Command = a
+			continue
+		}
+		opt.Positional = append(opt.Positional, a)
+	}
+	if err := opt.normalize(); err != nil {
+		return opt, err
+	}
+	return opt, nil
+}
+
+func setBool(opt *Options, name string, v bool) error {
+	switch name {
+	case "failed":
+		opt.Failed = v
+	case "refresh":
+		opt.Refresh = v
+	case "force":
+		opt.Force = v
+	case "stdout":
+		opt.Stdout = v
+	case "no-color":
+		opt.NoColor = v
+	case "plain":
+		opt.Plain = v
+	case "no-logs":
+		opt.NoLogs = v
+	case "check":
+		opt.Check = v
+	case "verbose":
+		opt.Verbose = v
+	case "help":
+		opt.Help = v
+	case "version":
+		opt.ShowVer = v
+	default:
+		return fmt.Errorf("unknown flag --%s", name)
+	}
+	return nil
+}
+
+func setValue(opt *Options, name, val string) error {
+	switch name {
+	case "repo":
+		opt.Repo = val
+	case "branch":
+		opt.Branch = val
+	case "commit":
+		opt.Commit = val
+	case "workflow":
+		opt.Workflow = val
+	case "event":
+		opt.Event = val
+	case "job":
+		opt.Job = val
+	case "grep":
+		opt.Grep = val
+	case "context":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 0 {
+			return fmt.Errorf("--context expects a non-negative integer, got %q", val)
+		}
+		opt.ContextLines = n
+	case "limit":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 0 {
+			return fmt.Errorf("--limit expects a non-negative integer, got %q", val)
+		}
+		opt.Limit = n
+	case "attempt":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 1 {
+			return fmt.Errorf("--attempt expects a positive integer, got %q", val)
+		}
+		opt.Attempt = n
+	case "format":
+		opt.Format = strings.ToLower(val)
+	case "out", "output":
+		opt.Out = val
+	case "timeout":
+		d, err := parseDuration(val)
+		if err != nil {
+			return err
+		}
+		opt.Timeout = d
+	case "cache-dir":
+		opt.CacheDir = val
+	case "token":
+		opt.Token = val
+	case "base-url":
+		opt.BaseURL = strings.TrimRight(val, "/")
+	case "concurrency":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 1 || n > 8 {
+			return fmt.Errorf("--concurrency expects an integer from 1 to 8, got %q", val)
+		}
+		opt.Concurrency = n
+	case "max-log-bytes":
+		n, err := strconv.ParseInt(val, 10, 64)
+		if err != nil || n <= 0 {
+			return fmt.Errorf("--max-log-bytes expects a positive integer, got %q", val)
+		}
+		opt.MaxLogBytes = n
+	default:
+		return fmt.Errorf("unknown flag --%s", name)
+	}
+	return nil
+}
+
+func parseDuration(v string) (time.Duration, error) {
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs <= 0 {
+			return 0, fmt.Errorf("--timeout expects a positive duration, got %q", v)
+		}
+		return time.Duration(secs) * time.Second, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("--timeout expects a duration such as 90s or 5m, got %q", v)
+	}
+	return d, nil
+}
+
+func (o *Options) normalize() error {
+	if o.Command == "" {
+		o.Command = "show"
+	}
+	if !commands[o.Command] {
+		return fmt.Errorf("unknown command %q", o.Command)
+	}
+	if o.Format == "" {
+		o.Format = "text"
+	}
+	switch o.Format {
+	case "text", "json", "llm":
+	default:
+		return fmt.Errorf("--format must be text, json or llm, got %q", o.Format)
+	}
+
+	pos := o.Positional
+	switch o.Command {
+	case "show":
+		if len(pos) > 0 {
+			if o.RunID != 0 {
+				return fmt.Errorf("run ID given twice")
+			}
+			id, err := strconv.ParseInt(pos[0], 10, 64)
+			if err != nil || id <= 0 {
+				return fmt.Errorf("invalid run ID %q (expected a positive number)", pos[0])
+			}
+			o.RunID = id
+			pos = pos[1:]
+		}
+		if len(pos) > 0 {
+			return fmt.Errorf("unexpected argument %q", pos[0])
+		}
+	case "job":
+		if len(pos) > 0 {
+			if o.Job != "" {
+				return fmt.Errorf("job given twice")
+			}
+			o.Job = pos[0]
+			pos = pos[1:]
+		}
+		if o.Job == "" {
+			return fmt.Errorf("job requires a name or ID: rnv job test-windows")
+		}
+		if len(pos) > 0 {
+			return fmt.Errorf("unexpected argument %q", pos[0])
+		}
+	case "jobs", "logs", "export":
+		if len(pos) > 0 {
+			return fmt.Errorf("unexpected argument %q", pos[0])
+		}
+	case "cache":
+		if len(pos) > 1 {
+			return fmt.Errorf("cache takes at most one action (info or clear)")
+		}
+		if len(pos) == 1 {
+			switch pos[0] {
+			case "info", "clear":
+			default:
+				return fmt.Errorf("unknown cache action %q (expected info or clear)", pos[0])
+			}
+			o.Positional = pos
+		} else {
+			o.Positional = []string{"info"}
+		}
+	}
+
+	if o.Grep != "" {
+		re, err := regexp.Compile(o.Grep)
+		if err != nil {
+			return fmt.Errorf("invalid --grep pattern: %w", err)
+		}
+		o.GrepRe = re
+	}
+	if o.Command == "export" && o.Out == "" {
+		o.Out = "ci-report"
+	}
+	if o.Command == "logs" && o.Format != "text" {
+		return fmt.Errorf("logs supports text output only")
+	}
+	if o.Plain {
+		o.NoColor = true
+	}
+	return nil
+}
+
+// Usage returns the help text.
+func Usage() string {
+	return `Runventory (rnv) — retrieve, inspect and preserve CI run logs.
+
+Usage:
+  rnv [flags]                 Inspect the most relevant workflow run
+  rnv <run-id>                Inspect a specific run
+  rnv jobs                    List jobs of the selected run
+  rnv job <name|id>           Inspect one job
+  rnv logs [flags]            Print retrieved job logs
+  rnv export [flags]          Write a complete report directory
+  rnv cache [info|clear]      Inspect or clear the local cache
+
+Selection:
+  --repo owner/name      Repository override (default: detected from git)
+  --branch <name>        Restrict to a branch (default: current branch)
+  --commit <rev>         Restrict to a commit (default: HEAD)
+  --workflow <name|file> Restrict to a workflow
+  --event <event>        Restrict to an event, e.g. push or pull_request
+  --failed               Select the latest failed run / failed jobs
+  --attempt <n>          Select a workflow attempt (default: latest)
+  --refresh              Ignore cached metadata and logs
+
+Inspection:
+  --job <name|id>        Restrict to one job
+  --grep <pattern>       Search log contents (RE2 syntax)
+  --context <n>          Lines of context around --grep matches
+  --limit <n>            Cap printed lines (truncation is reported)
+
+Output:
+  --format text|json|llm Output format for show, jobs and export summaries
+  --no-color, --plain    Disable color
+  --stdout               Print logs to stdout (default for logs)
+  --no-logs              Fetch metadata only
+  --check                Exit non-zero when the CI conclusion is unsuccessful
+
+Export:
+  -o, --out <path>       Target directory (default: ci-report) or .log file
+  --force                Replace an existing export target
+
+Environment:
+  GH_TOKEN, GITHUB_TOKEN   GitHub token (gh auth token is used as a fallback)
+  RNV_CACHE_DIR            Cache directory (default: OS user cache dir)
+  NO_COLOR                 Disable color
+
+Exit codes:
+  0 success   1 operational failure   2 invalid arguments   3 authentication
+  4 run or logs unavailable            5 network or API       6 incomplete retrieval
+`
+}

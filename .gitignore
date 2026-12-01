@@ -1,0 +1,18 @@
+# Binaries
+/rnv
+/rnv.exe
+/cmd/rnv/rnv
+/cmd/rnv/rnv.exe
+
+# Test and coverage output
+*.test
+*.out
+coverage.html
+
+# Local reports
+/ci-report/
+/failure-report/
+*.log
+
+# Local tooling
+.atomcode/

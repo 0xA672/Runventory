@@ -1,0 +1,308 @@
+# Runventory (`rnv`)
+
+**Retrieve. Inspect. Preserve.**
+
+Runventory is a small command-line tool for retrieving, inspecting and preserving CI
+execution logs. It removes the navigation between *something failed* and *here is what
+happened*, and it keeps the original logs intact for later investigation or for AI agents.
+
+The initial provider is GitHub Actions. The implementation uses the GitHub REST API
+directly; the GitHub CLI is **not** a runtime dependency.
+
+---
+
+## Build
+
+```bash
+go build ./cmd/rnv        # produces ./rnv (rnv.exe on Windows)
+go test ./...
+```
+
+No third-party dependencies: everything is Go standard library.
+
+---
+
+## Quick start
+
+```bash
+# Inspect the most relevant run for the current branch and commit
+rnv
+
+# Inspect the latest failed run
+rnv --failed
+
+# Inspect a specific run (and a specific attempt)
+rnv 123456789
+rnv 123456789 --attempt 2
+
+# List jobs, inspect one job
+rnv jobs
+rnv job test-windows
+
+# Print logs, search them, filter failures
+rnv logs
+rnv logs --failed
+rnv logs --job test-windows
+rnv logs --grep 'error' --context 10
+
+# Write a complete report
+rnv export
+rnv export --failed -o ./failure-report/
+rnv export --job test-windows -o ./windows.log
+rnv export --refresh --force
+
+# Structured output
+rnv --format json
+rnv --format llm
+```
+
+Flags may appear before or after the command (`rnv logs --failed` and
+`rnv --failed logs` are equivalent). `--` ends flag parsing.
+
+---
+
+## Run discovery
+
+Without a run ID, selection works like this:
+
+1. Resolve the repository: `--repo` wins, otherwise remotes are inspected with the
+   preference order `origin`, `upstream`, then a single GitHub remote. Several distinct
+   GitHub remotes without `origin`/`upstream` is an error, not a guess — `origin` is
+   not assumed to be the intended repository.
+2. Resolve the target commit: `--commit` (any git revision), otherwise the current
+   `HEAD` of the working directory.
+3. Fetch candidate workflow runs from GitHub (`head_sha`, `branch`, `event`).
+4. Filter locally by branch, event, workflow (name, file name, or path) and commit.
+   A commit matches only itself; short SHAs match the full SHA as a prefix.
+5. Prefer the most recent run by `created_at`.
+6. If two runs remain equally recent, `rnv` refuses to guess and lists the candidates
+   with their IDs.
+
+The selected run never comes from a different branch or commit than requested. If the
+current commit has no run, `rnv` reports that instead of showing an unrelated run.
+
+`--failed` means “restrict to failures”. It selects the latest *failed* run when
+choosing a run, and failed jobs when a command selects jobs (`logs`, `export`, `jobs`).
+`rnv` without `--failed` still reports the failure conclusion and failed steps.
+
+Attempts are first-class: `--attempt N` selects one attempt, and metadata, jobs and
+logs are all scoped to that attempt. Logs from different attempts are never mixed.
+
+---
+
+## Authentication
+
+Resolution order:
+
+1. `--token`
+2. `GH_TOKEN`
+3. `GITHUB_TOKEN`
+4. `gh auth token` — only when `gh` is installed (optional)
+
+Unauthenticated access works for public repositories. Tokens are never printed, never
+written into reports or logs, and are dropped when a log download redirects to a
+different host. Authentication failures report the source that was used and how to fix
+it (exit code 3).
+
+---
+
+## Retrieval semantics
+
+Logs are fetched per job from the job log endpoint, following redirects to short-lived
+download URLs. Responses that are ZIP archives are unpacked with strict entry validation;
+the extracted text is stored byte-for-byte.
+
+Every job gets an independent retrieval state:
+
+| State | Meaning |
+|---|---|
+| `complete` | the full available log was retrieved |
+| `partial` | retrieval succeeded but content may be incomplete (e.g. job still running) |
+| `missing` | the server has no log (expired retention or none produced) |
+| `failed` | retrieval was attempted and failed (network, size cap, unsafe archive) |
+
+The report's overall status is `complete` when every job is complete, `partial` when at
+least one log was retrieved, and `failed` when none were. This is tracked separately from
+the CI conclusion: a failed CI run with complete logs is a complete retrieval.
+
+Other rules:
+
+- An empty log is a successful retrieval of empty content (`0` lines), not a failure.
+- An unsuccessful download is never treated as an empty log.
+- A file that cannot be fully retrieved is reported by name and reason.
+- Downloads are streamed to disk, bounded by `--max-log-bytes` (default 256 MiB).
+- Bounded concurrency (`--concurrency`, 1–8, default 4) and bounded retries; server
+  `Retry-After` / `X-RateLimit-Reset` guidance is respected, but a wait longer than the
+  cap becomes a rate-limit error instead of hanging.
+- Partial logs are re-downloaded on the next run rather than trusted from cache.
+
+---
+
+## Output
+
+- Terminal summaries, `--format json` and `--format llm` go to **stdout**.
+- Progress, warnings, truncation notices and diagnostics go to **stderr**, so stdout
+  stays pipeable.
+- Color is used only on a terminal, is disabled by `--no-color`, `--plain` or `NO_COLOR`,
+  and never carries meaning on its own: every status has a textual label (`PASS`, `FAIL`,
+  `SKIP`, `CANCEL`, `RUN`, `QUEUE`, …).
+- `--grep` uses RE2 syntax via Go's regexp package. Matches are prefixed
+  `job:line:`, context lines `job:line-`.
+- `--limit N` caps printed lines. Truncation is always announced on stderr with the
+  number of lines shown, the total and the full log location. Filtered output never
+  replaces the preserved log.
+
+---
+
+## Report layout
+
+```text
+ci-report/
+├── summary.md      derived: human summary
+├── metadata.json   derived: versioned structured metadata
+├── full.log        derived: concatenation with per-job headers
+└── jobs/
+    ├── test-linux.log    verbatim download
+    ├── test-windows.log  verbatim download
+    └── clippy.log        verbatim download
+```
+
+`metadata.json` is versioned (`"schema_version": 1`) and distinguishes retrieval status
+from conclusion:
+
+```json
+{
+  "schema_version": 1,
+  "repository": "owner/project",
+  "run_id": 123456,
+  "attempt": 1,
+  "commit": "abc1234…",
+  "conclusion": "failure",
+  "retrieval": { "status": "complete", "retrieved_jobs": 3, "total_jobs": 3 },
+  "jobs": [
+    {
+      "name": "test-windows",
+      "conclusion": "failure",
+      "log_status": "complete",
+      "log_file": "jobs/test-windows.log"
+    }
+  ]
+}
+```
+
+Export rules:
+
+- Files under `jobs/` are the authoritative evidence and are never rewritten.
+- `summary.md`, `metadata.json` and `full.log` are derived and say so.
+- Job names are slugified to safe file names; collisions get numeric suffixes.
+- The whole directory is assembled in a sibling temporary directory and moved into
+  place, and `metadata.json` is written last, so an interrupted export never looks
+  complete.
+- An existing target is refused unless `--force` is given.
+- `rnv export --job <name> -o path.log` writes a single raw log; without the `.log`
+  suffix it writes a directory.
+
+---
+
+## Inspection
+
+- Failed jobs and steps are always identified from run metadata.
+- Findings are heuristics (GitHub annotations, compiler/test/make/npm/panic patterns,
+  non-zero exits, timeouts). They are labeled *heuristic, not exhaustive*, carry a line
+  number, and reference their source log file. They are a convenience, never a diagnosis.
+- `rnv job <name>` prints metadata, steps, findings and a labeled log tail.
+
+---
+
+## Cache
+
+Default location: the OS user cache directory (`%LocalAppData%\rnv` on Windows,
+`~/.cache/rnv` on Linux, `~/Library/Caches/rnv` on macOS). Override with
+`RNV_CACHE_DIR` or `--cache-dir`.
+
+```text
+<cache>/v1/<owner>/<repo>/<run-id>-<attempt>/
+├── run.json
+├── jobs.json
+└── jobs/<job-id>.log + <job-id>.json
+```
+
+- Run and job metadata is cached only for completed runs, so in-progress data is never
+  stale.
+- Logs are cached per job and per attempt.
+- `--refresh` bypasses caches and re-downloads.
+- Negative results (missing/failed logs) are not cached, so they are retried next time.
+- `rnv cache info` prints location, run count, file count and size.
+- `rnv cache clear` removes only `<cache>/v1`, and refuses to run when the cache
+  directory is a filesystem root or contains the working directory.
+
+---
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | operation completed successfully |
+| 1 | general operational failure |
+| 2 | invalid arguments or configuration |
+| 3 | authentication or authorization failure |
+| 4 | run or logs unavailable |
+| 5 | network or API failure (including rate limits) |
+| 6 | incomplete retrieval |
+
+A successfully retrieved failed CI run exits `0`. Use `--check` to exit `1` when the CI
+conclusion is unsuccessful. Retrieval incompleteness (6) is reported ahead of `--check`.
+
+---
+
+## Security
+
+- CI logs are untrusted data: `rnv` displays and stores them, and never executes
+  downloaded scripts or binaries.
+- Nothing is uploaded anywhere.
+- Archive entries are validated against absolute paths, drive letters, `..` traversal,
+  symlinks, entry counts and size caps.
+- Tokens are not printed and not included in reports; diagnostics avoid leaking private
+  repository details beyond the repository you asked about.
+- Exported logs may contain secrets echoed by CI. Treat report directories as sensitive.
+
+---
+
+## Architecture
+
+| Package | Responsibility |
+|---|---|
+| `cmd/rnv` | entry point, signal handling |
+| `internal/cli` | argument parsing, command dispatch, exit codes |
+| `internal/github` | REST client, credentials, pagination, retries, log download |
+| `internal/discovery` | remote parsing, git context, run and job selection |
+| `internal/retrieval` | log acquisition, ZIP handling, completeness tracking |
+| `internal/archive` | defensive ZIP reading |
+| `internal/inspection` | grep/context filtering, heuristic error extraction |
+| `internal/report` | terminal, JSON, Markdown and LLM output, export |
+| `internal/cache` | deterministic local cache |
+| `internal/fsutil` | atomic writes, directory statistics |
+
+---
+
+## Testing
+
+```bash
+go test ./...
+go vet ./...
+```
+
+Coverage includes remote parsing, run selection (including ambiguity and no-substitution),
+job selection, JSON schema shape, log filtering, error extraction, archive traversal and
+symlink rejection, cache invalidation, ZIP log downloads behind redirects, rate limits,
+missing logs, partial retrieval, cancellation and CLI exit codes. Integration tests use
+`httptest` servers and never touch real GitHub.
+
+---
+
+## Non-goals
+
+Workflow creation/modification/reruns/cancellation, CI configuration editing, automatic
+code fixing, remote AI diagnosis, a full GitHub CLI replacement, and multi-provider
+support in this release. GitLab CI, Azure Pipelines, Jenkins, live log following, a TUI,
+and MCP integration are future work and deliberately not started.

@@ -1,0 +1,268 @@
+// Package cache stores run metadata and retrieved logs locally.
+package cache
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/runventory/rnv/internal/fsutil"
+	"github.com/runventory/rnv/internal/github"
+)
+
+// Version is part of the on-disk layout. Bumping it invalidates old entries.
+const Version = "v1"
+
+// Store is a local cache rooted at a directory.
+type Store struct {
+	Root string
+}
+
+// DefaultDir returns the cache directory: the override, then RNV_CACHE_DIR,
+// then the OS user cache directory.
+func DefaultDir(override string) (string, error) {
+	if v := strings.TrimSpace(override); v != "" {
+		return v, nil
+	}
+	if v := strings.TrimSpace(os.Getenv("RNV_CACHE_DIR")); v != "" {
+		return v, nil
+	}
+	base, err := os.UserCacheDir()
+	if err != nil {
+		return "", fmt.Errorf("cannot determine cache directory: %w", err)
+	}
+	return filepath.Join(base, "rnv"), nil
+}
+
+// New returns a store rooted at root.
+func New(root string) *Store { return &Store{Root: root} }
+
+func sanitize(part string) string {
+	part = strings.ReplaceAll(part, "\\", "_")
+	part = strings.ReplaceAll(part, "/", "_")
+	part = strings.TrimSpace(part)
+	if part == "" || part == "." || part == ".." {
+		return "_"
+	}
+	return part
+}
+
+// RunDir is the directory holding one attempt of a run.
+func (s *Store) RunDir(repo github.Repo, runID int64, attempt int) string {
+	if attempt <= 0 {
+		attempt = 1
+	}
+	return filepath.Join(s.Root, Version, sanitize(repo.Owner), sanitize(repo.Name),
+		fmt.Sprintf("%d-%d", runID, attempt))
+}
+
+func (s *Store) runFile(repo github.Repo, runID int64, attempt int, name string) string {
+	return filepath.Join(s.RunDir(repo, runID, attempt), name)
+}
+
+// LogPath is the cache location for a job log.
+func (s *Store) LogPath(repo github.Repo, runID int64, attempt int, jobID int64) string {
+	return filepath.Join(s.RunDir(repo, runID, attempt), "jobs", fmt.Sprintf("%d.log", jobID))
+}
+
+func readJSON(path string, v any) (bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if err := json.Unmarshal(data, v); err != nil {
+		return false, fmt.Errorf("corrupt cache file %s: %w", path, err)
+	}
+	return true, nil
+}
+
+func writeJSON(path string, v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return fsutil.WriteFileAtomic(path, append(data, '\n'))
+}
+
+// RunEntry is cached run metadata.
+type RunEntry struct {
+	CachedAt time.Time  `json:"cached_at"`
+	Run      github.Run `json:"run"`
+}
+
+// SaveRun caches run metadata for a repository.
+func (s *Store) SaveRun(repo github.Repo, run github.Run) error {
+	if run.ID == 0 {
+		return errors.New("cannot cache run with no ID")
+	}
+	return writeJSON(s.runFile(repo, run.ID, run.Attempt, "run.json"),
+		RunEntry{CachedAt: time.Now().UTC(), Run: run})
+}
+
+// LoadRun reads cached run metadata.
+func (s *Store) LoadRun(repo github.Repo, runID int64, attempt int) (github.Run, bool, error) {
+	var entry RunEntry
+	ok, err := readJSON(s.runFile(repo, runID, attempt, "run.json"), &entry)
+	if err != nil || !ok {
+		return github.Run{}, false, err
+	}
+	return entry.Run, true, nil
+}
+
+// JobsEntry is cached job metadata.
+type JobsEntry struct {
+	CachedAt time.Time    `json:"cached_at"`
+	Jobs     []github.Job `json:"jobs"`
+}
+
+// SaveJobs caches job metadata for an attempt.
+func (s *Store) SaveJobs(repo github.Repo, runID int64, attempt int, jobs []github.Job) error {
+	if attempt <= 0 {
+		attempt = 1
+	}
+	return writeJSON(s.runFile(repo, runID, attempt, "jobs.json"),
+		JobsEntry{CachedAt: time.Now().UTC(), Jobs: jobs})
+}
+
+// LoadJobs reads cached job metadata.
+func (s *Store) LoadJobs(repo github.Repo, runID int64, attempt int) ([]github.Job, bool, error) {
+	var entry JobsEntry
+	ok, err := readJSON(s.runFile(repo, runID, attempt, "jobs.json"), &entry)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	return entry.Jobs, true, nil
+}
+
+// LogRecord describes a cached log without reading it.
+type LogRecord struct {
+	JobID       int64     `json:"job_id"`
+	JobName     string    `json:"job_name"`
+	State       string    `json:"state"`
+	Reason      string    `json:"reason,omitempty"`
+	Bytes       int64     `json:"bytes"`
+	Lines       int       `json:"lines"`
+	RetrievedAt time.Time `json:"retrieved_at"`
+	FromArchive bool      `json:"from_archive"`
+}
+
+// SaveLog stores a retrieved log and its record.
+func (s *Store) SaveLog(repo github.Repo, runID int64, attempt int, rec LogRecord, data []byte) error {
+	if rec.JobID == 0 {
+		return errors.New("cannot cache log for job without ID")
+	}
+	dir := s.RunDir(repo, runID, attempt)
+	if err := os.MkdirAll(filepath.Join(dir, "jobs"), 0o755); err != nil {
+		return err
+	}
+	if err := fsutil.WriteFileAtomic(s.LogPath(repo, runID, attempt, rec.JobID), data); err != nil {
+		return err
+	}
+	return writeJSON(filepath.Join(dir, "jobs", fmt.Sprintf("%d.json", rec.JobID)), rec)
+}
+
+// LoadLog returns a cached log and its record.
+func (s *Store) LoadLog(repo github.Repo, runID int64, attempt int, jobID int64) ([]byte, LogRecord, bool, error) {
+	dir := s.RunDir(repo, runID, attempt)
+	var rec LogRecord
+	ok, err := readJSON(filepath.Join(dir, "jobs", fmt.Sprintf("%d.json", jobID)), &rec)
+	if err != nil || !ok {
+		return nil, LogRecord{}, false, err
+	}
+	data, err := os.ReadFile(s.LogPath(repo, runID, attempt, jobID))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, LogRecord{}, false, nil
+		}
+		return nil, LogRecord{}, false, err
+	}
+	return data, rec, true, nil
+}
+
+// Clear removes every cached entry.
+func (s *Store) Clear() error {
+	root := s.Root
+	if strings.TrimSpace(root) == "" {
+		return errors.New("cache directory is empty")
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	// Never delete a filesystem root or a directory containing the working dir.
+	if filepath.Dir(abs) == abs {
+		return fmt.Errorf("refusing to clear filesystem root %s", abs)
+	}
+	if wd, err := os.Getwd(); err == nil {
+		if wdAbs, err := filepath.Abs(wd); err == nil {
+			if wdAbs == abs || strings.HasPrefix(wdAbs, abs+string(filepath.Separator)) {
+				return fmt.Errorf("refusing to clear %s: it contains the working directory", abs)
+			}
+		}
+	}
+	versionDir := filepath.Join(abs, Version)
+	if !fsutil.Exists(versionDir) {
+		return nil
+	}
+	return os.RemoveAll(versionDir)
+}
+
+// Info summarizes the cache.
+type Info struct {
+	Root  string
+	Runs  int
+	Files int
+	Bytes int64
+}
+
+// Info walks the cache and reports its size.
+func (s *Store) Info() (Info, error) {
+	info := Info{Root: s.Root}
+	runsDir := filepath.Join(s.Root, Version)
+	owners, err := os.ReadDir(runsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return info, nil
+		}
+		return info, err
+	}
+	for _, owner := range owners {
+		if !owner.IsDir() {
+			continue
+		}
+		repos, err := os.ReadDir(filepath.Join(runsDir, owner.Name()))
+		if err != nil {
+			continue
+		}
+		for _, repo := range repos {
+			if !repo.IsDir() {
+				continue
+			}
+			repoDir := filepath.Join(runsDir, owner.Name(), repo.Name())
+			runs, err := os.ReadDir(repoDir)
+			if err != nil {
+				continue
+			}
+			for _, run := range runs {
+				if !run.IsDir() {
+					continue
+				}
+				info.Runs++
+				files, bytes, err := fsutil.DirSize(filepath.Join(repoDir, run.Name()))
+				if err != nil {
+					return info, err
+				}
+				info.Files += files
+				info.Bytes += bytes
+			}
+		}
+	}
+	return info, nil
+}

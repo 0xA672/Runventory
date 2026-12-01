@@ -1,0 +1,205 @@
+package report
+
+import (
+	"fmt"
+	"io"
+	"strings"
+)
+
+// Style controls terminal decoration. Color never carries meaning on its own.
+type Style struct {
+	Color bool
+}
+
+const (
+	ansiReset  = "\x1b[0m"
+	ansiBold   = "\x1b[1m"
+	ansiDim    = "\x1b[2m"
+	ansiRed    = "\x1b[31m"
+	ansiGreen  = "\x1b[32m"
+	ansiYellow = "\x1b[33m"
+	ansiCyan   = "\x1b[36m"
+)
+
+func (s Style) paint(code, text string) string {
+	if !s.Color || code == "" {
+		return text
+	}
+	return code + text + ansiReset
+}
+
+// ConclusionLabel maps a conclusion (or status, when unfinished) to a short
+// upper-case label that is meaningful without color.
+func ConclusionLabel(conclusion, status string) string {
+	switch conclusion {
+	case "success":
+		return "PASS"
+	case "failure", "timed_out", "startup_failure":
+		return "FAIL"
+	case "skipped":
+		return "SKIP"
+	case "cancelled":
+		return "CANCEL"
+	case "neutral":
+		return "NEUTRAL"
+	case "action_required":
+		return "ACTION"
+	}
+	switch status {
+	case "in_progress":
+		return "RUN"
+	case "queued", "waiting", "pending", "requested":
+		return "QUEUE"
+	case "completed":
+		return "DONE"
+	}
+	return "UNKNOWN"
+}
+
+func labelStyle(label string) string {
+	switch label {
+	case "PASS":
+		return ansiGreen
+	case "FAIL":
+		return ansiRed
+	case "SKIP":
+		return ansiDim
+	case "CANCEL", "QUEUE", "ACTION":
+		return ansiYellow
+	default:
+		return ansiCyan
+	}
+}
+
+// StatusBadge renders an aligned, colorized badge for terminal output.
+func (s Style) StatusBadge(conclusion, status string) string {
+	label := ConclusionLabel(conclusion, status)
+	return s.paint(labelStyle(label), fmt.Sprintf("%-6s", label))
+}
+
+// WriteText writes the concise terminal summary.
+func (r *Report) WriteText(w io.Writer, st Style) {
+	printf := func(format string, args ...any) { fmt.Fprintf(w, format, args...) }
+
+	printf("%s\n\n", st.paint(ansiBold, "Runventory"))
+
+	field := func(name, value string) {
+		if value == "" {
+			value = "-"
+		}
+		printf("  %-12s %s\n", name+":", value)
+	}
+	field("Repository", r.Repository)
+	field("Branch", r.Branch)
+	field("Commit", short(r.Commit))
+	workflow := r.Workflow
+	if r.WorkflowPath != "" && r.WorkflowPath != r.Workflow {
+		workflow += " (" + r.WorkflowPath + ")"
+	}
+	field("Workflow", workflow)
+	runRef := fmt.Sprintf("#%d", r.RunNumber)
+	if r.RunNumber == 0 {
+		runRef = fmt.Sprintf("id %d", r.RunID)
+	} else if r.RunID != 0 {
+		runRef = fmt.Sprintf("%s (id %d)", runRef, r.RunID)
+	}
+	field("Run", runRef)
+	field("Attempt", fmt.Sprintf("%d", r.Attempt))
+	field("Event", r.Event)
+	printf("  %-12s %s\n", "Conclusion:", st.paint(conclusionColor(r.Conclusion), strings.ToUpper(r.Conclusion)))
+
+	if len(r.Jobs) > 0 {
+		printf("\n%s\n", st.paint(ansiBold, "Jobs"))
+		for _, j := range r.Jobs {
+			line := fmt.Sprintf("  %s %s", st.StatusBadge(j.Conclusion, j.Status), j.Name)
+			if j.LogStatus != "" && j.LogStatus != "complete" && j.LogStatus != "not-retrieved" {
+				line += st.paint(ansiDim, " (log "+j.LogStatus+")")
+			}
+			printf("%s\n", line)
+		}
+	}
+
+	failedSteps := false
+	for _, j := range r.Jobs {
+		if len(j.FailedSteps) == 0 {
+			continue
+		}
+		if !failedSteps {
+			printf("\n%s\n", st.paint(ansiBold, "Failed steps"))
+			failedSteps = true
+		}
+		printf("  %s\n", j.Name)
+		for _, s := range j.FailedSteps {
+			printf("    %s\n", s)
+		}
+	}
+
+	if r.Retrieval.Status != "" && r.Retrieval.Status != "not-attempted" {
+		printf("\n%s\n", st.paint(ansiBold, "Logs"))
+		printf("  %d / %d available jobs retrieved%s\n", r.Retrieval.RetrievedJobs, r.Retrieval.TotalJobs,
+			completenessNote(r))
+	}
+	for _, warn := range r.Warnings {
+		printf("  %s %s\n", st.paint(ansiYellow, "!"), warn)
+	}
+
+	if findings := r.Findings(); len(findings) > 0 {
+		printf("\n%s\n", st.paint(ansiBold, "Errors (heuristic)"))
+		shown := 0
+		for _, f := range findings {
+			if shown >= 10 {
+				printf("  %s\n", st.paint(ansiDim, fmt.Sprintf("… %d more (see `rnv export`)", len(findings)-shown)))
+				break
+			}
+			printf("  %s:%d %s\n", f.Job, f.Line, truncate(f.Text, 120))
+			shown++
+		}
+	}
+
+	printf("\n")
+	if len(r.FailedJobs()) > 0 {
+		printf("Use `rnv logs --failed` to inspect failures.\n")
+	}
+	printf("Use `rnv export` to save the complete report.\n")
+}
+
+func completenessNote(r *Report) string {
+	switch r.Retrieval.Status {
+	case "complete":
+		return ""
+	case "partial":
+		return "  (partial: some logs were unavailable)"
+	case "failed":
+		return "  (failed: no logs could be retrieved)"
+	case "missing":
+		return "  (missing: no logs were available)"
+	}
+	return ""
+}
+
+func conclusionColor(conclusion string) string {
+	switch conclusion {
+	case "success":
+		return ansiGreen
+	case "failure", "timed_out", "startup_failure":
+		return ansiRed
+	}
+	return ansiYellow
+}
+
+func short(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
+
+func truncate(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	if max <= 1 {
+		return s[:max]
+	}
+	return s[:max-1] + "…"
+}

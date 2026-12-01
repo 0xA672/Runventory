@@ -1,0 +1,292 @@
+package report
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/runventory/rnv/internal/discovery"
+	"github.com/runventory/rnv/internal/github"
+	"github.com/runventory/rnv/internal/inspection"
+	"github.com/runventory/rnv/internal/retrieval"
+)
+
+func fixture(t *testing.T) (discovery.Resolved, []github.Job, []retrieval.JobResult) {
+	t.Helper()
+	created := time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
+	run := github.Run{
+		ID: 123, RunNumber: 7, Attempt: 2, WorkflowID: 9, Name: "CI",
+		Path: ".github/workflows/ci.yml", HeadSHA: "abcdef1234567890",
+		HeadBranch: "main", Event: "push", Status: "completed",
+		Conclusion: "failure", CreatedAt: created, RunStartedAt: created,
+		HTMLURL: "https://github.com/owner/repo/actions/runs/123",
+	}
+	resolved := discovery.Resolved{
+		Repo:       github.Repo{Owner: "owner", Name: "repo"},
+		RepoSource: "origin",
+		Selection:  discovery.Selection{Run: run, Reason: "most recent run"},
+	}
+	jobs := []github.Job{
+		{
+			ID: 10, Name: "test-linux", Status: "completed", Conclusion: "success",
+			Steps: []github.Step{{Number: 1, Name: "Run tests", Status: "completed", Conclusion: "success"}},
+		},
+		{
+			ID: 11, Name: "test-windows", Status: "completed", Conclusion: "failure",
+			Steps: []github.Step{
+				{Number: 1, Name: "Set up job", Status: "completed", Conclusion: "success"},
+				{Number: 2, Name: "Run tests", Status: "completed", Conclusion: "failure"},
+			},
+		},
+	}
+	results := []retrieval.JobResult{
+		{Job: jobs[0], State: retrieval.Complete, Bytes: 12, Lines: 2, Path: "/tmp/a.log", RetrievedAt: created},
+		{Job: jobs[1], State: retrieval.Complete, Bytes: 30, Lines: 3, Path: "/tmp/b.log", RetrievedAt: created},
+	}
+	return resolved, jobs, results
+}
+
+func buildFixture(t *testing.T) *Report {
+	t.Helper()
+	resolved, jobs, results := fixture(t)
+	return Build(Input{
+		Resolved: resolved,
+		Jobs:     jobs,
+		Results:  results,
+		Findings: map[int64][]inspection.Finding{
+			11: {{Kind: "github-annotation", Line: 3, Text: "error: tests failed"}},
+		},
+		Now: time.Date(2026, 10, 5, 13, 0, 0, 0, time.UTC),
+	})
+}
+
+func TestBuildReportFields(t *testing.T) {
+	rep := buildFixture(t)
+	if rep.SchemaVersion != SchemaVersion {
+		t.Fatalf("schema = %d", rep.SchemaVersion)
+	}
+	if rep.Repository != "owner/repo" || rep.RunID != 123 || rep.Attempt != 2 {
+		t.Fatalf("identity: %#v", rep)
+	}
+	if rep.Retrieval.Status != "complete" || rep.Retrieval.RetrievedJobs != 2 || rep.Retrieval.TotalJobs != 2 {
+		t.Fatalf("retrieval: %#v", rep.Retrieval)
+	}
+	if got := len(rep.FailedJobs()); got != 1 || rep.FailedJobs()[0].Name != "test-windows" {
+		t.Fatalf("failed jobs: %d", got)
+	}
+	if len(rep.Findings()) != 1 || rep.Findings()[0].Job != "test-windows" {
+		t.Fatalf("findings: %#v", rep.Findings())
+	}
+	if rep.Jobs[1].FailedSteps[0] != "Run tests" {
+		t.Fatalf("failed steps: %#v", rep.Jobs[1].FailedSteps)
+	}
+}
+
+func TestReportJSONShape(t *testing.T) {
+	data, err := buildFixture(t).JSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["schema_version"].(float64) != 1 {
+		t.Fatalf("schema_version = %v", doc["schema_version"])
+	}
+	if doc["repository"] != "owner/repo" {
+		t.Fatalf("repository = %v", doc["repository"])
+	}
+	ret := doc["retrieval"].(map[string]any)
+	if ret["status"] != "complete" || ret["retrieved_jobs"].(float64) != 2 || ret["total_jobs"].(float64) != 2 {
+		t.Fatalf("retrieval = %#v", ret)
+	}
+	jobs := doc["jobs"].([]any)
+	job := jobs[1].(map[string]any)
+	if job["name"] != "test-windows" || job["log_status"] != "complete" {
+		t.Fatalf("job = %#v", job)
+	}
+}
+
+func TestPartialRetrievalReportsStatus(t *testing.T) {
+	resolved, jobs, results := fixture(t)
+	results[1] = retrieval.JobResult{Job: jobs[1], State: retrieval.Missing, Reason: "no log available"}
+	rep := Build(Input{Resolved: resolved, Jobs: jobs, Results: results})
+	if rep.Retrieval.Status != "partial" || rep.Retrieval.RetrievedJobs != 1 {
+		t.Fatalf("retrieval = %#v", rep.Retrieval)
+	}
+	if len(rep.Warnings) != 1 || !strings.Contains(rep.Warnings[0], "test-windows") {
+		t.Fatalf("warnings = %#v", rep.Warnings)
+	}
+	if rep.Complete() {
+		t.Fatal("partial retrieval must not report complete")
+	}
+}
+
+func TestTextOutput(t *testing.T) {
+	var b strings.Builder
+	buildFixture(t).WriteText(&b, Style{})
+	out := b.String()
+	for _, want := range []string{"Runventory", "Repository:", "FAIL", "test-windows", "Run tests", "available jobs retrieved"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestLLMOutput(t *testing.T) {
+	var b strings.Builder
+	buildFixture(t).WriteLLM(&b)
+	out := b.String()
+	for _, want := range []string{"## Identity", "## Conclusion", "## Failed jobs", "## Logs", "## Retrieval completeness", "source:"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestSlug(t *testing.T) {
+	cases := map[string]string{
+		"test-windows":       "test-windows",
+		"Test / Linux (x64)": "test-linux-x64",
+		"  weird__name..  ":  "weird__name",
+		"..":                 "",
+		"":                   "",
+		"a//b":               "a-b",
+	}
+	for in, want := range cases {
+		if got := Slug(in); got != want {
+			t.Fatalf("Slug(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestUniqueSlugs(t *testing.T) {
+	slugs := uniqueSlugs([]Job{{ID: 1, Name: "test"}, {ID: 2, Name: "test"}, {ID: 3, Name: "Test!"}})
+	if slugs[1] != "test" || slugs[2] != "test-2" || slugs[3] != "test-3" {
+		t.Fatalf("slugs = %#v", slugs)
+	}
+}
+
+func TestExportDirectory(t *testing.T) {
+	rep := buildFixture(t)
+	logs := map[int64][]byte{
+		10: []byte("linux ok\n"),
+		11: []byte("line1\nerror: tests failed\nline3\n"),
+	}
+	parent := t.TempDir()
+	target := filepath.Join(parent, "ci-report")
+	sum, err := Write(rep, ExportOptions{
+		Dir:  target,
+		Read: func(jobID int64) ([]byte, error) { return logs[jobID], nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Single || sum.Jobs != 2 || len(sum.Files) != 5 {
+		t.Fatalf("summary = %#v", sum)
+	}
+	for _, name := range []string{"summary.md", "metadata.json", "full.log", "jobs/test-linux.log", "jobs/test-windows.log"} {
+		path := filepath.Join(target, filepath.FromSlash(name))
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("missing %s: %v", name, err)
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(target, "jobs", "test-windows.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != string(logs[11]) {
+		t.Fatalf("log content not preserved verbatim: %q", raw)
+	}
+	meta, err := os.ReadFile(filepath.Join(target, "metadata.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		SchemaVersion int `json:"schema_version"`
+		Jobs          []struct {
+			Name    string `json:"name"`
+			LogFile string `json:"log_file"`
+		} `json:"jobs"`
+	}
+	if err := json.Unmarshal(meta, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.SchemaVersion != 1 || doc.Jobs[1].LogFile != "jobs/test-windows.log" {
+		t.Fatalf("metadata = %#v", doc)
+	}
+	// Findings now reference the exported file.
+	if rep.Jobs[1].Findings[0].Source != "jobs/test-windows.log" {
+		t.Fatalf("finding source = %q", rep.Jobs[1].Findings[0].Source)
+	}
+	// No stray temp directories remain.
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".rnv-export-") {
+			t.Fatalf("leftover temp dir %s", e.Name())
+		}
+	}
+}
+
+func TestExportRefusesExistingTarget(t *testing.T) {
+	rep := buildFixture(t)
+	read := func(int64) ([]byte, error) { return []byte("x\n"), nil }
+	target := t.TempDir()
+	if _, err := Write(rep, ExportOptions{Dir: target, Read: read}); !errors.Is(err, ErrExportExists) {
+		t.Fatalf("err = %v, want ErrExportExists", err)
+	}
+	if _, err := Write(rep, ExportOptions{Dir: target, Read: read, Force: true}); err != nil {
+		t.Fatalf("force export failed: %v", err)
+	}
+}
+
+func TestExportSingleJobFile(t *testing.T) {
+	rep := buildFixture(t)
+	target := filepath.Join(t.TempDir(), "windows.log")
+	sum, err := Write(rep, ExportOptions{
+		Dir:         target,
+		SingleJobID: 11,
+		Read:        func(int64) ([]byte, error) { return []byte("raw log\n"), nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sum.Single {
+		t.Fatalf("expected a single-file export")
+	}
+	data, err := os.ReadFile(target)
+	if err != nil || string(data) != "raw log\n" {
+		t.Fatalf("content = %q err %v", data, err)
+	}
+	if _, err := Write(rep, ExportOptions{Dir: target, SingleJobID: 11, Read: func(int64) ([]byte, error) { return nil, nil }}); !errors.Is(err, ErrExportExists) {
+		t.Fatalf("expected ErrExportExists, got %v", err)
+	}
+}
+
+func TestExportReportsUnavailableLogs(t *testing.T) {
+	resolved, jobs, results := fixture(t)
+	results[1] = retrieval.JobResult{Job: jobs[1], State: retrieval.Missing, Reason: "expired"}
+	rep := Build(Input{Resolved: resolved, Jobs: jobs, Results: results})
+	target := filepath.Join(t.TempDir(), "out")
+	sum, err := Write(rep, ExportOptions{
+		Dir:  target,
+		Read: func(jobID int64) ([]byte, error) { return []byte("ok\n"), nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sum.Unavailable) != 1 || !strings.Contains(sum.Unavailable[0], "test-windows") {
+		t.Fatalf("unavailable = %#v", sum.Unavailable)
+	}
+	if sum.Jobs != 1 {
+		t.Fatalf("jobs = %d", sum.Jobs)
+	}
+}

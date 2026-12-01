@@ -1,0 +1,388 @@
+// Package cli implements Runventory's command line interface.
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/runventory/rnv/internal/cache"
+	"github.com/runventory/rnv/internal/discovery"
+	"github.com/runventory/rnv/internal/github"
+	"github.com/runventory/rnv/internal/inspection"
+	"github.com/runventory/rnv/internal/report"
+	"github.com/runventory/rnv/internal/retrieval"
+)
+
+// Exit codes. Retrieval success and CI success are separate concepts.
+const (
+	ExitOK          = 0
+	ExitFailure     = 1
+	ExitUsage       = 2
+	ExitAuth        = 3
+	ExitUnavailable = 4
+	ExitNetwork     = 5
+	ExitIncomplete  = 6
+)
+
+// App holds the injectable parts of the CLI.
+type App struct {
+	Stdout io.Writer
+	Stderr io.Writer
+	// IsTerminal reports whether a writer is a terminal (color support).
+	IsTerminal func(io.Writer) bool
+	// Getwd supplies the working directory used for git discovery.
+	Getwd func() (string, error)
+	// GitRunner runs git commands; nil uses the git executable.
+	GitRunner discovery.GitRunner
+	// TokenRunner resolves `gh auth token`; nil uses the real CLI.
+	TokenRunner github.TokenRunner
+	// HTTPClient overrides the API transport.
+	HTTPClient *http.Client
+	// Now overrides the clock.
+	Now func() time.Time
+
+	verbose      bool
+	forceRefresh bool
+}
+
+// New returns an App writing to stdout and stderr.
+func New(stdout, stderr io.Writer) *App {
+	return &App{
+		Stdout:     stdout,
+		Stderr:     stderr,
+		IsTerminal: defaultIsTerminal,
+		Getwd:      os.Getwd,
+		Now:        time.Now,
+	}
+}
+
+// Run executes a command line and returns the process exit code.
+func Run(args []string, stdout, stderr io.Writer) int {
+	return RunContext(context.Background(), args, stdout, stderr)
+}
+
+// RunContext executes a command line with a cancellable context.
+func RunContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	return New(stdout, stderr).RunContext(ctx, args)
+}
+
+// RunContext executes a parsed command line.
+func (a *App) RunContext(ctx context.Context, args []string) int {
+	opt, err := ParseArgs(args)
+	if err != nil {
+		a.errorf("rnv: %v", err)
+		a.errorf("run `rnv --help` for usage")
+		return ExitUsage
+	}
+	if opt.Help {
+		fmt.Fprint(a.Stdout, Usage())
+		return ExitOK
+	}
+	if opt.ShowVer {
+		fmt.Fprintf(a.Stdout, "rnv %s\n", Version)
+		return ExitOK
+	}
+	a.verbose = opt.Verbose
+	a.forceRefresh = opt.Refresh
+
+	if opt.Command == "cache" {
+		return a.runCache(opt)
+	}
+
+	if opt.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, opt.Timeout)
+		defer cancel()
+	}
+
+	store, err := a.openStore(opt)
+	if err != nil {
+		a.errorf("rnv: %v", err)
+		return ExitFailure
+	}
+
+	creds := github.ResolveCredentials(ctx, opt.Token, a.tokenRunner())
+	a.debugf("authentication source: %s", creds.Source)
+
+	client := a.newClient(opt, creds)
+	dir, err := a.Getwd()
+	if err != nil {
+		a.errorf("rnv: cannot determine working directory: %v", err)
+		return ExitFailure
+	}
+
+	resolved, err := discovery.Resolve(ctx, client, discovery.Request{
+		Dir:          dir,
+		RepoOverride: opt.Repo,
+		Branch:       opt.Branch,
+		Commit:       opt.Commit,
+		Workflow:     opt.Workflow,
+		Event:        opt.Event,
+		Failed:       opt.Failed,
+		RunID:        opt.RunID,
+		Attempt:      opt.Attempt,
+	}, a.gitRunner())
+	if err != nil {
+		return a.fail(err)
+	}
+	a.debugf("selected run %d attempt %d (%s)", resolved.Selection.Run.ID, resolved.Selection.Run.Attempt, resolved.Selection.Reason)
+
+	jobs, err := a.loadJobs(ctx, client, store, resolved)
+	if err != nil {
+		return a.fail(err)
+	}
+	if len(jobs) == 0 {
+		a.errorf("rnv: run %d has no jobs", resolved.Selection.Run.ID)
+		return ExitUnavailable
+	}
+
+	switch opt.Command {
+	case "show":
+		return a.cmdShow(ctx, opt, client, store, resolved, jobs)
+	case "jobs":
+		return a.cmdJobs(ctx, opt, client, store, resolved, jobs)
+	case "job":
+		return a.cmdJob(ctx, opt, client, store, resolved, jobs)
+	case "logs":
+		return a.cmdLogs(ctx, opt, client, store, resolved, jobs)
+	case "export":
+		return a.cmdExport(ctx, opt, client, store, resolved, jobs)
+	default:
+		a.errorf("rnv: unsupported command %q", opt.Command)
+		return ExitUsage
+	}
+}
+
+func (a *App) openStore(opt Options) (*cache.Store, error) {
+	dir, err := cache.DefaultDir(opt.CacheDir)
+	if err != nil {
+		return nil, err
+	}
+	return cache.New(dir), nil
+}
+
+func (a *App) tokenRunner() github.TokenRunner {
+	if a.TokenRunner != nil {
+		return a.TokenRunner
+	}
+	// Only try the GitHub CLI when it is actually installed.
+	if _, err := exec.LookPath("gh"); err != nil {
+		return nil
+	}
+	return github.ExecTokenRunner
+}
+
+func (a *App) newClient(opt Options, creds github.Credentials) *github.Client {
+	c := github.NewClient(creds.Token)
+	if opt.BaseURL != "" {
+		c.BaseURL = opt.BaseURL
+	}
+	if a.HTTPClient != nil {
+		c.HTTP = a.HTTPClient
+	}
+	if opt.Timeout > 0 && opt.Timeout < 120*time.Second {
+		c.HTTP.Timeout = opt.Timeout
+	}
+	c.Logf = func(format string, args ...any) { a.debugf(format, args...) }
+	return c
+}
+
+func (a *App) gitRunner() discovery.GitRunner {
+	if a.GitRunner != nil {
+		return a.GitRunner
+	}
+	return execGit
+}
+
+func execGit(ctx context.Context, dir string, args ...string) (string, error) {
+	full := append([]string{"-C", dir}, args...)
+	cmd := exec.CommandContext(ctx, "git", full...)
+	out, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return string(out), fmt.Errorf("git %s: %s", strings.Join(args, " "), strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return string(out), fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	return string(out), nil
+}
+
+// loadJobs returns job metadata, consulting the cache for completed runs.
+func (a *App) loadJobs(ctx context.Context, c *github.Client, store *cache.Store, resolved discovery.Resolved) ([]github.Job, error) {
+	run := resolved.Selection.Run
+	if !a.refreshMostRecent() && run.Status == "completed" {
+		if jobs, ok, err := store.LoadJobs(resolved.Repo, run.ID, run.Attempt); err == nil && ok {
+			a.debugf("using cached job metadata for run %d", run.ID)
+			return jobs, nil
+		}
+	}
+	jobs, err := c.ListJobs(ctx, resolved.Repo, run.ID, run.Attempt)
+	if err != nil {
+		return nil, err
+	}
+	if run.Status == "completed" {
+		if err := store.SaveJobs(resolved.Repo, run.ID, run.Attempt, jobs); err != nil {
+			a.debugf("could not cache job metadata: %v", err)
+		}
+	}
+	return jobs, nil
+}
+
+func (a *App) refreshMostRecent() bool { return a.forceRefresh }
+
+func (a *App) retrieve(ctx context.Context, opt Options, c *github.Client, store *cache.Store, resolved discovery.Resolved, jobs []github.Job) (*retrieval.Result, error) {
+	return retrieval.Fetch(ctx, c, store, resolved.Repo, resolved.Selection.Run, jobs, retrieval.Options{
+		Concurrency: opt.Concurrency,
+		Refresh:     opt.Refresh,
+		MaxLogBytes: opt.MaxLogBytes,
+		Logf:        func(format string, args ...any) { a.debugf(format, args...) },
+	})
+}
+
+// buildReport assembles a report from retrieval results.
+func (a *App) buildReport(resolved discovery.Resolved, jobs []github.Job, results []retrieval.JobResult, findings map[int64][]inspection.Finding) *report.Report {
+	in := report.Input{
+		Resolved: resolved,
+		Jobs:     jobs,
+		Results:  results,
+		Findings: findings,
+	}
+	if a.Now != nil {
+		in.Now = a.Now()
+	}
+	return report.Build(in)
+}
+
+func (a *App) fail(err error) int {
+	code := exitCodeFor(err)
+	a.errorf("rnv: %v", err)
+	if errors.Is(err, discovery.ErrNoMatchingRun) {
+		a.errorf("hint: the commit may not be pushed or CI did not run for it; try --branch, --workflow, --event, or pass a run ID")
+	}
+	if ctxErr := errors.Is(err, context.Canceled); ctxErr {
+		a.errorf("hint: operation cancelled")
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		a.errorf("hint: raise --timeout for slow downloads")
+	}
+	return code
+}
+
+func exitCodeFor(err error) int {
+	var ge *github.Error
+	if errors.As(err, &ge) {
+		switch ge.Kind {
+		case github.KindAuth:
+			return ExitAuth
+		case github.KindNotFound:
+			return ExitUnavailable
+		case github.KindNetwork, github.KindRateLimit:
+			return ExitNetwork
+		default:
+			return ExitFailure
+		}
+	}
+	switch {
+	case errors.Is(err, discovery.ErrNoMatchingRun), errors.Is(err, discovery.ErrNoMatchingJob):
+		return ExitUnavailable
+	case errors.Is(err, discovery.ErrAmbiguousRun):
+		return ExitUsage
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return ExitNetwork
+	case errors.Is(err, discovery.ErrGitUnavailable), errors.Is(err, discovery.ErrNoGitHubRemote),
+		errors.Is(err, discovery.ErrAmbiguousRepo):
+		return ExitUsage
+	default:
+		return ExitFailure
+	}
+}
+
+func (a *App) runCache(opt Options) int {
+	dir, err := cache.DefaultDir(opt.CacheDir)
+	if err != nil {
+		a.errorf("rnv: %v", err)
+		return ExitFailure
+	}
+	store := cache.New(dir)
+	action := "info"
+	if len(opt.Positional) > 0 {
+		action = opt.Positional[0]
+	}
+	switch action {
+	case "clear":
+		if err := store.Clear(); err != nil {
+			a.errorf("rnv: %v", err)
+			return ExitFailure
+		}
+		fmt.Fprintf(a.Stdout, "cleared cache at %s\n", dir)
+		return ExitOK
+	default:
+		info, err := store.Info()
+		if err != nil {
+			a.errorf("rnv: %v", err)
+			return ExitFailure
+		}
+		fmt.Fprintf(a.Stdout, "cache: %s\n", info.Root)
+		fmt.Fprintf(a.Stdout, "runs:  %d\n", info.Runs)
+		fmt.Fprintf(a.Stdout, "files: %d\n", info.Files)
+		fmt.Fprintf(a.Stdout, "size:  %s\n", humanBytes(info.Bytes))
+		return ExitOK
+	}
+}
+
+func (a *App) errorf(format string, args ...any) {
+	fmt.Fprintf(a.Stderr, format+"\n", args...)
+}
+
+func (a *App) debugf(format string, args ...any) {
+	if a.verbose {
+		fmt.Fprintf(a.Stderr, "rnv: "+format+"\n", args...)
+	}
+}
+
+func defaultIsTerminal(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
+}
+
+// useColor reports whether ANSI color should be emitted.
+func (a *App) useColor(opt Options) bool {
+	if opt.NoColor || opt.Plain || opt.Format != "text" {
+		return false
+	}
+	if os.Getenv("NO_COLOR") != "" {
+		return false
+	}
+	if a.IsTerminal == nil {
+		return false
+	}
+	return a.IsTerminal(a.Stdout)
+}
+
+func humanBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit; m /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}

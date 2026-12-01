@@ -1,0 +1,280 @@
+// Package report turns retrieval results into terminal, JSON, Markdown and
+// agent-oriented output.
+package report
+
+import (
+	"encoding/json"
+	"strings"
+	"time"
+
+	"github.com/runventory/rnv/internal/discovery"
+	"github.com/runventory/rnv/internal/github"
+	"github.com/runventory/rnv/internal/inspection"
+	"github.com/runventory/rnv/internal/retrieval"
+)
+
+// SchemaVersion identifies the metadata.json layout.
+const SchemaVersion = 1
+
+// ToolName is recorded in generated reports.
+const ToolName = "rnv"
+
+// RetrievalStatus is the completeness block of a report.
+type RetrievalStatus struct {
+	Status        string `json:"status"`
+	RetrievedJobs int    `json:"retrieved_jobs"`
+	TotalJobs     int    `json:"total_jobs"`
+}
+
+// Step is one job step.
+type Step struct {
+	Number     int    `json:"number"`
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+}
+
+// Finding is a derived hint pointing at an original log location.
+type Finding struct {
+	Job    string `json:"job"`
+	Kind   string `json:"kind"`
+	Line   int    `json:"line"`
+	Text   string `json:"text"`
+	Source string `json:"source,omitempty"`
+}
+
+// Job is one job in a report.
+type Job struct {
+	ID          int64     `json:"id"`
+	Name        string    `json:"name"`
+	Status      string    `json:"status"`
+	Conclusion  string    `json:"conclusion"`
+	StartedAt   string    `json:"started_at,omitempty"`
+	CompletedAt string    `json:"completed_at,omitempty"`
+	LogStatus   string    `json:"log_status"`
+	LogFile     string    `json:"log_file,omitempty"`
+	LogBytes    int64     `json:"log_bytes"`
+	LogLines    int       `json:"log_lines"`
+	LogReason   string    `json:"log_reason,omitempty"`
+	LogCached   bool      `json:"log_cached"`
+	Steps       []Step    `json:"steps,omitempty"`
+	FailedSteps []string  `json:"failed_steps,omitempty"`
+	Findings    []Finding `json:"findings,omitempty"`
+}
+
+// Failed reports whether the job conclusion is unsuccessful.
+func (j Job) Failed() bool {
+	return j.Conclusion == "failure" || j.Conclusion == "timed_out" || j.Conclusion == "startup_failure"
+}
+
+// Report is the complete description of one run attempt.
+type Report struct {
+	SchemaVersion    int             `json:"schema_version"`
+	GeneratedAt      string          `json:"generated_at"`
+	Tool             string          `json:"tool"`
+	Repository       string          `json:"repository"`
+	RepositorySource string          `json:"repository_source,omitempty"`
+	Branch           string          `json:"branch"`
+	Commit           string          `json:"commit"`
+	Event            string          `json:"event"`
+	WorkflowID       int64           `json:"workflow_id"`
+	Workflow         string          `json:"workflow"`
+	WorkflowPath     string          `json:"workflow_path,omitempty"`
+	RunID            int64           `json:"run_id"`
+	RunNumber        int64           `json:"run_number"`
+	Attempt          int             `json:"attempt"`
+	Status           string          `json:"status"`
+	Conclusion       string          `json:"conclusion"`
+	CreatedAt        string          `json:"created_at,omitempty"`
+	RunStartedAt     string          `json:"run_started_at,omitempty"`
+	UpdatedAt        string          `json:"updated_at,omitempty"`
+	URL              string          `json:"url,omitempty"`
+	SelectionReason  string          `json:"selection_reason,omitempty"`
+	Retrieval        RetrievalStatus `json:"retrieval"`
+	Jobs             []Job           `json:"jobs"`
+	Warnings         []string        `json:"warnings,omitempty"`
+}
+
+// Input collects everything needed to build a report.
+type Input struct {
+	Resolved discovery.Resolved
+	Jobs     []github.Job
+	Results  []retrieval.JobResult
+	Findings map[int64][]inspection.Finding
+	// LogFiles maps job IDs to report-relative log paths, when exported.
+	LogFiles map[int64]string
+	Now      time.Time
+}
+
+// Build assembles a report. Findings are attached per job with their source.
+func Build(in Input) *Report {
+	run := in.Resolved.Selection.Run
+	now := in.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	r := &Report{
+		SchemaVersion:    SchemaVersion,
+		GeneratedAt:      now.UTC().Format(time.RFC3339),
+		Tool:             ToolName,
+		Repository:       in.Resolved.Repo.String(),
+		RepositorySource: in.Resolved.RepoSource,
+		Branch:           run.HeadBranch,
+		Commit:           run.HeadSHA,
+		Event:            run.Event,
+		WorkflowID:       run.WorkflowID,
+		Workflow:         run.WorkflowLabel(),
+		WorkflowPath:     run.Path,
+		RunID:            run.ID,
+		RunNumber:        run.RunNumber,
+		Attempt:          run.Attempt,
+		Status:           run.Status,
+		Conclusion:       orUnknown(run.Conclusion),
+		CreatedAt:        rfc3339(run.CreatedAt),
+		RunStartedAt:     rfc3339(run.RunStartedAt),
+		UpdatedAt:        rfc3339(run.UpdatedAt),
+		URL:              run.HTMLURL,
+		SelectionReason:  in.Resolved.Selection.Reason,
+	}
+
+	results := make(map[int64]retrieval.JobResult, len(in.Results))
+	for _, res := range in.Results {
+		results[res.Job.ID] = res
+	}
+	retrieved := 0
+	for _, gj := range in.Jobs {
+		j := Job{
+			ID:          gj.ID,
+			Name:        gj.Name,
+			Status:      gj.Status,
+			Conclusion:  orUnknown(gj.Conclusion),
+			StartedAt:   rfc3339Ptr(gj.StartedAt),
+			CompletedAt: rfc3339Ptr(gj.CompletedAt),
+			LogStatus:   "not-retrieved",
+		}
+		for _, st := range gj.Steps {
+			j.Steps = append(j.Steps, Step{
+				Number: st.Number, Name: st.Name, Status: st.Status, Conclusion: orUnknown(st.Conclusion),
+			})
+		}
+		if fs := gj.FailedSteps(); len(fs) > 0 {
+			for _, st := range fs {
+				j.FailedSteps = append(j.FailedSteps, st.Name)
+			}
+		}
+		if res, ok := results[gj.ID]; ok {
+			j.LogStatus = string(res.State)
+			j.LogBytes = res.Bytes
+			j.LogLines = res.Lines
+			j.LogReason = res.Reason
+			j.LogCached = res.FromCache
+			if res.State.Retrieved() {
+				retrieved++
+			}
+		}
+		if path, ok := in.LogFiles[gj.ID]; ok {
+			j.LogFile = path
+		}
+		for _, f := range in.Findings[gj.ID] {
+			finding := Finding{Job: gj.Name, Kind: f.Kind, Line: f.Line, Text: f.Text}
+			if j.LogFile != "" {
+				finding.Source = j.LogFile
+			}
+			j.Findings = append(j.Findings, finding)
+		}
+		r.Jobs = append(r.Jobs, j)
+	}
+
+	if in.Results != nil {
+		r.Retrieval = RetrievalStatus{
+			Status:        string(overallState(in.Results)),
+			RetrievedJobs: retrieved,
+			TotalJobs:     len(in.Jobs),
+		}
+		for _, res := range in.Results {
+			if res.State == retrieval.Missing || res.State == retrieval.Failed {
+				r.Warnings = append(r.Warnings, res.Job.Name+": "+res.Reason)
+			}
+		}
+	} else {
+		r.Retrieval = RetrievalStatus{Status: "not-attempted", TotalJobs: len(in.Jobs)}
+	}
+	return r
+}
+
+func overallState(results []retrieval.JobResult) retrieval.State {
+	if len(results) == 0 {
+		return retrieval.Complete
+	}
+	complete, retrieved := 0, 0
+	for _, res := range results {
+		switch res.State {
+		case retrieval.Complete:
+			complete++
+			retrieved++
+		case retrieval.Partial:
+			retrieved++
+		}
+	}
+	switch {
+	case complete == len(results):
+		return retrieval.Complete
+	case retrieved > 0:
+		return retrieval.Partial
+	default:
+		return retrieval.Failed
+	}
+}
+
+func orUnknown(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "unknown"
+	}
+	return s
+}
+
+func rfc3339(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+func rfc3339Ptr(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return rfc3339(*t)
+}
+
+// JSON renders the report as indented JSON.
+func (r *Report) JSON() ([]byte, error) {
+	data, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(data, '\n'), nil
+}
+
+// FailedJobs returns jobs with an unsuccessful conclusion.
+func (r *Report) FailedJobs() []Job {
+	var out []Job
+	for _, j := range r.Jobs {
+		if j.Failed() {
+			out = append(out, j)
+		}
+	}
+	return out
+}
+
+// Findings returns every finding with its job context.
+func (r *Report) Findings() []Finding {
+	var out []Finding
+	for _, j := range r.Jobs {
+		out = append(out, j.Findings...)
+	}
+	return out
+}
+
+// Complete reports whether every job log was retrieved.
+func (r *Report) Complete() bool { return r.Retrieval.Status == string(retrieval.Complete) }

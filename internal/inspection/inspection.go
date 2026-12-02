@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"regexp"
+	"regexp/syntax"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -46,6 +47,87 @@ type FilterOptions struct {
 	Context int
 	// MaxMatches caps how many matches are rendered. Zero means no cap.
 	MaxMatches int
+	// prefilter/literals are the byte forms used while scanning raw lines;
+	// prefilterStr/literalStrs hold the same literals in string form for the
+	// already-decoded path. Keeping both is what lets either matcher avoid a
+	// per-line conversion: a []byte-to-string conversion in a call argument
+	// escapes and allocates, which is exactly the cost these paths exist to avoid.
+	prefilter    []byte
+	prefilterStr string
+	// literals is derived from Pattern by withPrefilter: when the pattern is
+	// nothing but a top-level alternation of plain literals, matching reduces to
+	// "the line contains one of these". Searching for a handful of known-bad
+	// strings is the common CI case, and byte search beats the regexp engine.
+	literals    [][]byte
+	literalStrs []string
+}
+
+// maxAlternationLiterals bounds the extracted set. Each branch costs one byte
+// search per line, so a pathological pattern is left to the engine rather than
+// turned into an unbounded scan.
+const maxAlternationLiterals = 32
+
+// withPrefilter derives the cheap matchers once per search rather than once per
+// line.
+func (opt FilterOptions) withPrefilter() FilterOptions {
+	if opt.Literal != nil || opt.Pattern == nil {
+		return opt
+	}
+	if lits := alternationLiterals(opt.Pattern); lits != nil {
+		opt.literals = lits
+		opt.literalStrs = make([]string, len(lits))
+		for i, lit := range lits {
+			opt.literalStrs[i] = string(lit)
+		}
+		return opt
+	}
+	if prefix := literalPrefix(opt.Pattern); len(prefix) > 0 {
+		opt.prefilter = prefix
+		opt.prefilterStr = string(prefix)
+	}
+	return opt
+}
+
+// alternationLiterals returns the literal branches of a pattern that is exactly
+// `a|b|c`, or nil when the pattern is anything else.
+//
+// The check is structural, not textual: the parsed regexp must be a top-level
+// alternation whose branches are single literals with no case folding. That
+// makes the rewrite an identity — such a pattern matches a line exactly when the
+// line contains one of the branches — instead of a guess about the pattern's
+// text. Anything with a group, an anchor, a class, a quantifier or a fold-case
+// flag is declined and stays with the engine.
+func alternationLiterals(re *regexp.Regexp) [][]byte {
+	parsed, err := syntax.Parse(re.String(), syntax.Perl)
+	if err != nil {
+		return nil
+	}
+	if parsed.Op != syntax.OpAlternate || len(parsed.Sub) < 2 || len(parsed.Sub) > maxAlternationLiterals {
+		return nil
+	}
+	literals := make([][]byte, 0, len(parsed.Sub))
+	for _, branch := range parsed.Sub {
+		if branch.Op != syntax.OpLiteral || branch.Flags&syntax.FoldCase != 0 || len(branch.Rune) == 0 {
+			return nil
+		}
+		literals = append(literals, []byte(string(branch.Rune)))
+	}
+	return literals
+}
+
+// literalPrefix returns a literal that every match of re must contain, or nil
+// when the pattern guarantees none. regexp documents LiteralPrefix as a string
+// that must begin any match, so a line that does not contain it cannot match;
+// scanning for it with bytes.Contains is vectorised and keeps the regexp engine
+// off the overwhelming majority of lines in a large log. An empty prefix (an
+// alternation of literals, an anchor, a leading class) yields nil and falls back
+// to the engine, which is the only sound behaviour.
+func literalPrefix(re *regexp.Regexp) []byte {
+	prefix, _ := re.LiteralPrefix()
+	if prefix == "" {
+		return nil
+	}
+	return []byte(prefix)
 }
 
 // matchBytes reports whether a raw line matches the filter. With neither
@@ -54,7 +136,17 @@ func (opt FilterOptions) matchBytes(line []byte) bool {
 	switch {
 	case opt.Literal != nil:
 		return bytes.Contains(line, opt.Literal)
+	case opt.literals != nil:
+		for _, literal := range opt.literals {
+			if bytes.Contains(line, literal) {
+				return true
+			}
+		}
+		return false
 	case opt.Pattern != nil:
+		if len(opt.prefilter) > 0 && !bytes.Contains(line, opt.prefilter) {
+			return false
+		}
 		return opt.Pattern.Match(line)
 	default:
 		return true
@@ -66,7 +158,17 @@ func (opt FilterOptions) matchText(text string) bool {
 	switch {
 	case opt.Literal != nil:
 		return bytes.Contains([]byte(text), opt.Literal)
+	case opt.literalStrs != nil:
+		for _, literal := range opt.literalStrs {
+			if strings.Contains(text, literal) {
+				return true
+			}
+		}
+		return false
 	case opt.Pattern != nil:
+		if len(opt.prefilterStr) > 0 && !strings.Contains(text, opt.prefilterStr) {
+			return false
+		}
 		return opt.Pattern.MatchString(text)
 	default:
 		return true
@@ -97,6 +199,7 @@ type FilterResult struct {
 // Filter finds lines matching opt.Pattern. Without a pattern every line is
 // reported as a match so callers can reuse the same rendering path.
 func Filter(lines []Line, opt FilterOptions) FilterResult {
+	opt = opt.withPrefilter()
 	res := FilterResult{TotalLines: len(lines)}
 	ctx := opt.Context
 	if ctx < 0 {
@@ -527,6 +630,7 @@ func EachLine(r io.Reader, maxLine int, fn func(line []byte, truncated bool) boo
 // Patterns are matched per line, which is also how output is reported
 // (`job:line:`), so a pattern relying on embedded newlines will not match.
 func StreamFilter(r io.Reader, opt FilterOptions, maxLine int) (FilterResult, error) {
+	opt = opt.withPrefilter()
 	var res FilterResult
 	ctx := opt.Context
 	if ctx < 0 {

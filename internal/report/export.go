@@ -2,6 +2,7 @@ package report
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,10 +21,15 @@ import (
 // ErrExportExists means the export target already exists and Force was not set.
 var ErrExportExists = errors.New("export target already exists")
 
-// exportConcurrency bounds how many job logs are fetched and written at once.
-// Logs are network-bound, but a modest cap keeps burst load from tripping
-// GitHub's secondary rate limits.
-const exportConcurrency = 4
+// defaultExportConcurrency bounds how many job logs are fetched and written at
+// once when the caller expresses no preference. Logs are network-bound, but a
+// modest cap keeps burst load from tripping GitHub's secondary rate limits.
+const defaultExportConcurrency = 4
+
+// maxExportConcurrency caps what a caller may ask for. It matches the CLI's
+// --concurrency range: past this the limit imposed by GitHub is reached sooner
+// than the extra parallelism helps.
+const maxExportConcurrency = 8
 
 // ExportOptions controls report export.
 type ExportOptions struct {
@@ -31,6 +37,9 @@ type ExportOptions struct {
 	Dir string
 	// Force replaces an existing target.
 	Force bool
+	// Concurrency bounds how many job logs are fetched and written at once.
+	// Zero means the default; values are clamped to [1, maxExportConcurrency].
+	Concurrency int
 	// Read streams the raw log bytes for a job ID. The caller must be able to
 	// serve each requested job; the reader is closed by the exporter.
 	Read func(jobID int64) (io.ReadCloser, error)
@@ -39,6 +48,17 @@ type ExportOptions struct {
 	// Protected lists paths that the export target must never be, delete, or
 	// contain (typically the cache directory).
 	Protected []string
+}
+
+// workers reports how many log transfers to run in parallel.
+func (o ExportOptions) workers() int {
+	switch {
+	case o.Concurrency < 1:
+		return defaultExportConcurrency
+	case o.Concurrency > maxExportConcurrency:
+		return maxExportConcurrency
+	}
+	return o.Concurrency
 }
 
 // ExportSummary reports what was written.
@@ -172,7 +192,7 @@ func writeDir(r *Report, opt ExportOptions) (ExportSummary, error) {
 		err     error
 	}
 	results := make([]phase1Result, len(r.Jobs))
-	sem := make(chan struct{}, exportConcurrency)
+	sem := make(chan struct{}, opt.workers())
 	var wg sync.WaitGroup
 	for i := range r.Jobs {
 		job := &r.Jobs[i]
@@ -245,15 +265,24 @@ func writeDir(r *Report, opt ExportOptions) (ExportSummary, error) {
 	summary.Files = append(summary.Files, "summary.md")
 	summary.Bytes += int64(len(md))
 
-	meta, err := r.JSON()
+	// Streamed, not marshaled whole: a 5000-job report is several megabytes of
+	// JSON, and the export already writes through a staging file, so the encoder
+	// can produce it in place. SetIndent plus Encode yields exactly the bytes
+	// Report.JSON returns (indented object and a trailing newline).
+	metaBytes, err := fsutil.WriteStreamAtomic(filepath.Join(tmp, "metadata.json"), func(w io.Writer) (int64, error) {
+		counter := &fsutil.LastByteWriter{W: w}
+		encoder := json.NewEncoder(counter)
+		encoder.SetIndent("", "  ")
+		if err := encoder.Encode(r); err != nil {
+			return counter.N, err
+		}
+		return counter.N, nil
+	})
 	if err != nil {
 		return ExportSummary{}, err
 	}
-	if err := fsutil.WriteFileAtomic(filepath.Join(tmp, "metadata.json"), meta); err != nil {
-		return ExportSummary{}, err
-	}
 	summary.Files = append(summary.Files, "metadata.json")
-	summary.Bytes += int64(len(meta))
+	summary.Bytes += metaBytes
 
 	// Everything is in the staging directory: flush it so the rename publishes
 	// complete entries, not just a complete directory.
@@ -279,6 +308,10 @@ func writeFullLog(path, jobsDir string, r *Report, written map[string]bool) (int
 		f.Close()
 		return 0, err
 	}
+	// One buffer for the whole concatenation, and recycled: a 30-job export of
+	// this derived file used to allocate a fresh 256 KiB buffer per job.
+	vbuf := fsutil.GetBuffer()
+	defer fsutil.PutBuffer(vbuf)
 	for i := range r.Jobs {
 		job := &r.Jobs[i]
 		if !written[job.LogFile] {
@@ -295,7 +328,7 @@ func writeFullLog(path, jobsDir string, r *Report, written map[string]bool) (int
 			return 0, err
 		}
 		tail := &fsutil.LastByteWriter{W: bw}
-		n, copyErr := io.CopyBuffer(tail, src, make([]byte, fsutil.CopyBufferSize))
+		n, copyErr := io.CopyBuffer(tail, src, vbuf)
 		src.Close()
 		if copyErr != nil {
 			f.Close()

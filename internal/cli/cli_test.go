@@ -339,6 +339,43 @@ func TestExportSingleJobFile(t *testing.T) {
 	}
 }
 
+// The llm format owns stdout: the report is the whole payload and the one-line
+// file summary belongs on stderr. The summary branch used to fall through and
+// append "Exported ..." to the report, for directory and single-job exports
+// alike.
+func TestExportLLMFormatKeepsReportOnly(t *testing.T) {
+	cases := []struct {
+		name string
+		args func(dir string) []string
+	}{
+		{"directory", func(dir string) []string {
+			return []string{"export", "-o", filepath.Join(dir, "ci-report")}
+		}},
+		{"single-job", func(dir string) []string {
+			return []string{"export", "--job", "test-windows", "-o", filepath.Join(dir, "windows.log")}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t)
+			args := append(tc.args(e.workDir), "--format", "llm")
+			code, out, errOut := e.run(args...)
+			if code != ExitOK {
+				t.Fatalf("exit = %d, stderr = %s", code, errOut)
+			}
+			if !strings.Contains(out, "# CI run evidence") {
+				t.Fatalf("stdout is not the llm report:\n%s", out)
+			}
+			if strings.Contains(out, "Exported") {
+				t.Fatalf("human summary leaked onto the report stream:\n%s", out)
+			}
+			if !strings.Contains(errOut, "wrote") {
+				t.Fatalf("file summary missing from stderr: %s", errOut)
+			}
+		})
+	}
+}
+
 func TestExportLogTargetRequiresOneJob(t *testing.T) {
 	e := newTestEnv(t)
 	target := filepath.Join(e.workDir, "out.log")
@@ -439,6 +476,12 @@ func TestUsageErrors(t *testing.T) {
 		{"export", "--no-logs"},
 		{"logs", "--out", "x"},
 		{"cache", "--force"},
+		// An attached empty value used to clear the setting, and normalize then
+		// filled in a default: the user asked for one path and got another.
+		{"export", "-o="},
+		{"--out="},
+		// --context sizes a per-match ring, so it is bounded rather than unbounded.
+		{"logs", "--context", "1001"},
 	}
 	for _, args := range cases {
 		code, _, errOut := e.run(args...)

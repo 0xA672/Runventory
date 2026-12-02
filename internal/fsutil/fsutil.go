@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // dirPerm is used for directories that may contain CI logs, which routinely
@@ -70,6 +71,32 @@ func WriteStreamAtomic(path string, write func(io.Writer) (int64, error)) (writt
 // small enough to stay cache-friendly.
 const CopyBufferSize = 256 << 10
 
+// copyBufferPool recycles stream-copy buffers. Every export of a 30-job run
+// allocates ~7.5 MiB of short-lived 256 KiB buffers for no reason: the size is
+// fixed and the buffer never escapes the copy.
+var copyBufferPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, CopyBufferSize)
+		return &b
+	},
+}
+
+// GetBuffer returns a CopyBufferSize scratch buffer for io.CopyBuffer. Return it
+// with PutBuffer; buffers are not zeroed, and callers must not retain them.
+func GetBuffer() []byte {
+	return *copyBufferPool.Get().(*[]byte)
+}
+
+// PutBuffer returns a buffer obtained from GetBuffer. A buffer of another size is
+// dropped rather than pooled, so a one-off large copy cannot pin memory here.
+func PutBuffer(b []byte) {
+	if cap(b) != CopyBufferSize {
+		return
+	}
+	b = b[:CopyBufferSize]
+	copyBufferPool.Put(&b)
+}
+
 // LastByteWriter records how many bytes passed through it and the final byte, so
 // a stream can be terminated with a newline without holding it in memory. It is
 // shared by log streaming, report export and archive extraction so the three
@@ -104,6 +131,13 @@ func SyncDir(path string) error {
 // GuardReplaceable rejects a target whose replacement would destroy the
 // filesystem root, the working directory, or any protected path (for example
 // the cache directory). It is shared by export and cache clearing.
+//
+// Comparison happens on resolved paths: a symlink, a junction or a differently
+// spelled alias of a protected directory is the same location, and a purely
+// lexical check would let `/cache` and `/link-to-cache` look distinct. The check
+// is still a point-in-time decision — the caller's rename is what makes the
+// replacement atomic — but resolving first closes the alias hole that a lexical
+// comparison leaves open.
 func GuardReplaceable(target string, protected ...string) error {
 	if strings.TrimSpace(target) == "" {
 		return errors.New("target is empty")
@@ -112,7 +146,7 @@ func GuardReplaceable(target string, protected ...string) error {
 	if err != nil {
 		return err
 	}
-	abs = filepath.Clean(abs)
+	abs = resolveExisting(abs)
 	if filepath.Dir(abs) == abs {
 		return fmt.Errorf("refusing to replace filesystem root %s", abs)
 	}
@@ -128,8 +162,8 @@ func GuardReplaceable(target string, protected ...string) error {
 		if err != nil {
 			continue
 		}
-		pa = filepath.Clean(pa)
-		if abs == pa {
+		pa = resolveExisting(pa)
+		if samePath(abs, pa) {
 			return fmt.Errorf("refusing to replace %s: it is %s", abs, pa)
 		}
 		if IsWithin(pa, abs) {
@@ -137,6 +171,45 @@ func GuardReplaceable(target string, protected ...string) error {
 		}
 	}
 	return nil
+}
+
+// resolveExisting returns p with its existing prefix resolved through symlinks,
+// keeping any not-yet-created tail in place: an export target usually does not
+// exist, but the directories above it do and may be linked.
+func resolveExisting(p string) string {
+	p = filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return filepath.Clean(resolved)
+	}
+	rest := ""
+	cur := p
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return p
+		}
+		rest = filepath.Join(filepath.Base(cur), rest)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Clean(filepath.Join(resolved, rest))
+		}
+	}
+}
+
+// samePath reports whether two absolute paths name the same location. When both
+// exist the filesystem decides, which also catches hard links, 8.3 short names
+// and case-insensitive aliases that no string comparison can see; otherwise the
+// resolved spellings are compared.
+func samePath(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ia, errA := os.Stat(a)
+	ib, errB := os.Stat(b)
+	if errA == nil && errB == nil {
+		return os.SameFile(ia, ib)
+	}
+	return false
 }
 
 // IsWithin reports whether path is inside root (exclusive).
@@ -149,6 +222,32 @@ func IsWithin(path, root string) bool {
 		return false
 	}
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// IsWindowsReservedName reports whether s names a reserved Windows device. The
+// reserves apply with an extension too: NUL.txt is still NUL, and a name is
+// unrepresentable on Windows whatever the current platform is. Callers that
+// derive an on-disk name from untrusted input (repository names, archive
+// entries) use it so the cache they write cannot be unusable on Windows.
+func IsWindowsReservedName(s string) bool {
+	base := s
+	if i := strings.IndexByte(base, '.'); i >= 0 {
+		base = base[:i]
+	}
+	// Windows reserves these names in any case, and callers no longer always hand
+	// over a lowercased component.
+	base = strings.ToLower(base)
+	switch base {
+	case "con", "prn", "aux", "nul":
+		return true
+	}
+	if len(base) == 4 {
+		prefix := base[:3]
+		if (prefix == "com" || prefix == "lpt") && base[3] >= '1' && base[3] <= '9' {
+			return true
+		}
+	}
+	return false
 }
 
 // Exists reports whether path names an existing file or directory.

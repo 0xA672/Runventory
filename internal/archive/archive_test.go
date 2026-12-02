@@ -3,6 +3,7 @@ package archive
 import (
 	"archive/zip"
 	"bytes"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io/fs"
@@ -49,11 +50,37 @@ func TestSafeEntryName(t *testing.T) {
 			t.Fatalf("SafeEntryName(%q) = %v, want nil", name, err)
 		}
 	}
-	invalid := []string{"", "../evil.log", "/abs/evil.log", "C:/evil.log", "a/../../evil.log", "nul\x00.log"}
+	invalid := []string{"", "../evil.log", "/abs/evil.log", "C:/evil.log", "a/../../evil.log", "nul\x00.log",
+		// Windows cannot represent these names, so an archive containing one
+		// cannot be extracted there.
+		"NUL", "nul.txt", "CON", "dir/COM1.log", "lpt9", "aux"}
 	for _, name := range invalid {
 		if err := SafeEntryName(name); err == nil {
 			t.Fatalf("SafeEntryName(%q) = nil, want error", name)
 		}
+	}
+}
+
+// A failed underlying write is terminal: the cap writer must not hand the next
+// chunk to a stream that already reported failure.
+type failWriter struct{ calls int }
+
+func (f *failWriter) Write(p []byte) (int, error) {
+	f.calls++
+	return 0, errors.New("disk full")
+}
+
+func TestCapWriterLatchesWriterError(t *testing.T) {
+	fw := &failWriter{}
+	c := &capWriter{w: fw, fileLeft: 100, totalLeft: 100, sepLeft: 10}
+	if _, err := c.Write([]byte("first")); err == nil {
+		t.Fatal("expected the writer error")
+	}
+	if _, err := c.Write([]byte("second")); err == nil {
+		t.Fatal("a write after a failed write succeeded")
+	}
+	if fw.calls != 1 {
+		t.Fatalf("underlying writer called %d times, want 1", fw.calls)
 	}
 }
 

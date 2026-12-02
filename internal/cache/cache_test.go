@@ -3,6 +3,8 @@ package cache
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -413,6 +415,242 @@ func TestPruneIndexStaysCorrect(t *testing.T) {
 	}
 	if _, err := os.Stat(fresh); err != nil {
 		t.Fatalf("a run added after the snapshot was lost: %v", err)
+	}
+}
+
+// One run removed and another added keeps the directory count identical. The
+// snapshot must be recognised as stale by membership, not cardinality, or the
+// run that appeared is invisible to that prune pass.
+func TestPruneIndexDetectsSwapNotJustCount(t *testing.T) {
+	store := New(t.TempDir())
+	repo := testRepo()
+	old := seedRun(t, store, repo, 1, time.Now().Add(-48*time.Hour), 64)
+
+	// Write a snapshot that mentions run 1.
+	if _, err := store.Prune(PruneOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Swap the directory out: run 1 disappears, run 2 appears, count unchanged.
+	if err := os.RemoveAll(old); err != nil {
+		t.Fatal(err)
+	}
+	fresh := seedRun(t, store, repo, 2, time.Now().Add(-48*time.Hour), 64)
+
+	// Both runs are older than the bound, so a correct pass evicts the survivor.
+	res, err := store.Prune(PruneOptions{MaxAge: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Runs != 1 {
+		t.Fatalf("removed %d runs, want 1: a count-matching index hid the swapped run", res.Runs)
+	}
+	if _, err := os.Stat(fresh); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the swapped-in run survived an age-bounded prune: %v", err)
+	}
+}
+
+// A detached run directory whose deletion failed sits in trash/. Retention must
+// be measured from the moment of detachment, which the destination name records:
+// a rename preserves the moved directory's own mtime, and that mtime records when
+// the run was last written, not when it was detached. It must also count against
+// the footprint until it is actually gone.
+func TestPruneSweepsStaleTrash(t *testing.T) {
+	store := New(t.TempDir())
+	holder := filepath.Join(store.Root, "trash", "1234")
+	now := time.Now()
+	stale := filepath.Join(holder, fmt.Sprintf("%d-oldrunner-1", now.Add(-2*trashRetention).UnixNano()))
+	fresh := filepath.Join(holder, fmt.Sprintf("%d-freshrunner-1", now.UnixNano()))
+	// Detached a moment ago but last written days ago: old mtime, recent
+	// detachment, so it must survive.
+	recentDetach := filepath.Join(holder, fmt.Sprintf("%d-oldmtime-1", now.UnixNano()))
+	for _, dir := range []string{stale, fresh, recentDetach} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "run.json"), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := now.Add(-72 * time.Hour)
+	if err := os.Chtimes(recentDetach, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	// The bytes are on disk, so the summary must say so.
+	info, err := store.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Files < 3 || info.Bytes < 6 {
+		t.Fatalf("trash not counted: files = %d bytes = %d", info.Files, info.Bytes)
+	}
+
+	if _, err := store.Prune(PruneOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale trash survived a prune: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("trash inside its retention was swept: %v", err)
+	}
+	if _, err := os.Stat(recentDetach); err != nil {
+		t.Fatalf("trash detached just now was swept because the run it holds is old: %v", err)
+	}
+}
+
+// Info has two paths: a full walk and a snapshot read. They must agree, or
+// `cache info` would change its answer depending on whether a prune has run.
+func TestInfoIndexMatchesWalk(t *testing.T) {
+	store := New(t.TempDir())
+	repo := testRepo()
+	seedRun(t, store, repo, 1, time.Now(), 64)
+	seedRun(t, store, repo, 2, time.Now(), 32)
+
+	walked, err := store.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if walked.Runs != 2 || walked.Files == 0 || walked.Bytes == 0 {
+		t.Fatalf("walk summary = %+v", walked)
+	}
+
+	// A prune writes the snapshot, so the next Info can answer from it.
+	if _, err := store.Prune(PruneOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	indexed, err := store.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if indexed.Runs != walked.Runs || indexed.Files != walked.Files || indexed.Bytes != walked.Bytes {
+		t.Fatalf("indexed summary %+v disagrees with walk %+v", indexed, walked)
+	}
+
+	// Removing a run invalidates membership: Info must fall back to the walk and
+	// stop counting the evicted directory.
+	if err := os.RemoveAll(store.RunDir(repo, 1, 1)); err != nil {
+		t.Fatal(err)
+	}
+	after, err := store.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Runs != 1 {
+		t.Fatalf("after removal: runs = %d, want 1", after.Runs)
+	}
+}
+
+// A download staging file left by a killed process must be swept once its
+// retention lapses, and must count against the footprint until then.
+func TestPruneSweepsStaleDownloadTemp(t *testing.T) {
+	store := New(t.TempDir())
+	tmpDir := filepath.Join(store.Root, "tmp")
+	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(tmpDir, "download-123")
+	fresh := filepath.Join(tmpDir, "download-456")
+	for _, path := range []string{stale, fresh} {
+		if err := os.WriteFile(path, []byte("partial log"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-2 * downloadTempRetention)
+	if err := os.Chtimes(stale, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := store.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Files < 2 || info.Bytes < 11 {
+		t.Fatalf("staging files not counted: files = %d bytes = %d", info.Files, info.Bytes)
+	}
+
+	if _, err := store.Prune(PruneOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale staging file survived a prune: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("staging file inside its retention was swept: %v", err)
+	}
+}
+
+// The index is only an accelerator. Random interleavings of writes, external
+// removals and prunes must never hide a run from a prune or leave Info
+// disagreeing with the filesystem: that is the failure mode a count-only
+// snapshot validation allowed, and it only shows up in sequences, not in single
+// operations.
+func TestPruneIndexRandomizedAgainstFilesystem(t *testing.T) {
+	rng := rand.New(rand.NewSource(20261202))
+	store := New(t.TempDir())
+	repo := testRepo()
+	live := map[int64]string{}
+	aged := map[string]time.Time{}
+	nextID := int64(1)
+
+	for step := 0; step < 150; step++ {
+		switch rng.Intn(4) {
+		case 0: // a run arrives
+			id := nextID
+			nextID++
+			at := time.Now().Add(-time.Duration(rng.Intn(72)) * time.Hour)
+			dir := seedRun(t, store, repo, id, at, 8+rng.Intn(64))
+			live[id] = dir
+			aged[dir] = at
+
+		case 1: // the directory disappears behind the cache's back
+			for id, dir := range live {
+				if err := os.RemoveAll(dir); err != nil {
+					t.Fatal(err)
+				}
+				delete(live, id)
+				delete(aged, dir)
+				break
+			}
+
+		case 2: // an unbounded prune sweeps and rewrites the snapshot only
+			if _, err := store.Prune(PruneOptions{}); err != nil {
+				t.Fatal(err)
+			}
+
+		case 3: // an age bound must evict exactly what is older than it
+			bound := time.Duration(rng.Intn(48)+1) * time.Hour
+			cutoff := time.Now().Add(-bound)
+			res, err := store.Prune(PruneOptions{MaxAge: bound})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const slack = time.Second
+			for id, dir := range live {
+				_, statErr := os.Stat(dir)
+				exists := statErr == nil
+				if exists && aged[dir].Before(cutoff.Add(-slack)) && res.Skipped == 0 {
+					t.Fatalf("step %d: run %d was older than the %s bound but survived", step, id, bound)
+				}
+				if !exists {
+					if aged[dir].After(cutoff.Add(slack)) {
+						t.Fatalf("step %d: run %d was newer than the %s bound but was evicted", step, id, bound)
+					}
+					delete(live, id)
+					delete(aged, dir)
+				}
+			}
+		}
+
+		// Whatever happened, the summary must describe the disk.
+		info, err := store.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := len(live); info.Runs != want {
+			t.Fatalf("step %d: Info().Runs = %d, want %d", step, info.Runs, want)
+		}
 	}
 }
 

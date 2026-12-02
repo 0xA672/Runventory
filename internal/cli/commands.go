@@ -61,6 +61,7 @@ func (a *App) cmdJobs(_ context.Context, opt Options, _ *github.Client, _ *cache
 		}
 		if len(filtered) == 0 {
 			fmt.Fprintf(a.Stdout, "run #%d has no failed jobs\n", runNumberOf(resolved.Selection.Run))
+			fmt.Fprintf(a.Stdout, "%s\n", report.Style{Color: a.useColor(opt)}.Dim("All jobs passed or were skipped; use `rnv jobs` for the full list."))
 			return a.checkConclusion(resolved, opt)
 		}
 		jobs = filtered
@@ -109,8 +110,15 @@ func (a *App) cmdJobs(_ context.Context, opt Options, _ *github.Client, _ *cache
 			other++
 		}
 	}
-	fmt.Fprintf(a.Stdout, "\n%d jobs: %d passed, %d failed, %d cancelled, %d skipped, %d other\n",
-		len(jobs), passed, failed, cancelled, skipped, other)
+	fmt.Fprintf(a.Stdout, "\n%d jobs: %s passed, %s failed, %s cancelled, %s skipped, %s other\n",
+		len(jobs),
+		st.Good(fmt.Sprint(passed)), st.Bad(fmt.Sprint(failed)),
+		st.Warn(fmt.Sprint(cancelled)), st.Dim(fmt.Sprint(skipped)), fmt.Sprint(other))
+	if failed > 0 {
+		fmt.Fprintf(a.Stdout, "%s\n", st.Dim("Inspect failures with `rnv logs --failed`; save the whole run with `rnv export`."))
+	} else {
+		fmt.Fprintf(a.Stdout, "%s\n", st.Dim("Inspect a log with `rnv logs --job <name>`; save the whole run with `rnv export`."))
+	}
 	return a.checkConclusion(resolved, opt)
 }
 

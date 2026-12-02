@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/0xA672/rnv/internal/cache"
@@ -382,6 +383,7 @@ func (a *App) runCache(opt Options) int {
 		return ExitFailure
 	}
 	store := cache.New(dir)
+	st := report.Style{Color: a.useColor(opt)}
 	action := "info"
 	if len(opt.Positional) > 0 {
 		action = opt.Positional[0]
@@ -392,7 +394,7 @@ func (a *App) runCache(opt Options) int {
 			a.errorf("rnv: %v", err)
 			return ExitFailure
 		}
-		fmt.Fprintf(a.Stdout, "cleared cache at %s\n", dir)
+		fmt.Fprintf(a.Stdout, "%s at %s\n", st.Good("cleared cache"), dir)
 		return ExitOK
 	case "prune":
 		res, err := store.Prune(cache.PruneOptions{MaxBytes: opt.MaxSize, MaxAge: opt.MaxAge})
@@ -400,13 +402,19 @@ func (a *App) runCache(opt Options) int {
 			a.errorf("rnv: %v", err)
 			return ExitFailure
 		}
-		fmt.Fprintf(a.Stdout, "pruned cache at %s\n", dir)
+		fmt.Fprintf(a.Stdout, "%s at %s\n", st.Bold("pruned cache"), dir)
 		fmt.Fprintf(a.Stdout, "runs:    %d removed (%d files, %s)\n", res.Runs, res.Files, humanBytes(res.Bytes))
 		if res.Orphans > 0 {
 			fmt.Fprintf(a.Stdout, "orphans: %d log bodies without a record (%s)\n", res.Orphans, humanBytes(res.OrphanBytes))
 		}
 		if res.Skipped > 0 {
 			fmt.Fprintf(a.Stdout, "skipped: %d entr(ies) that could not be pruned\n", res.Skipped)
+		}
+		switch {
+		case opt.MaxSize == 0 && opt.MaxAge == 0:
+			fmt.Fprintf(a.Stdout, "%s\n", st.Dim("No bound given: no runs were evicted by age or size (orphan bodies are still swept)."))
+		case res.Runs == 0:
+			fmt.Fprintf(a.Stdout, "%s\n", st.Dim("Nothing to evict: the cache is already within the bound."))
 		}
 		return ExitOK
 	default:
@@ -415,12 +423,18 @@ func (a *App) runCache(opt Options) int {
 			a.errorf("rnv: %v", err)
 			return ExitFailure
 		}
-		fmt.Fprintf(a.Stdout, "cache: %s\n", info.Root)
+		fmt.Fprintf(a.Stdout, "%s %s\n", st.Bold("cache:"), info.Root)
 		fmt.Fprintf(a.Stdout, "runs:  %d\n", info.Runs)
 		fmt.Fprintf(a.Stdout, "files: %d\n", info.Files)
 		fmt.Fprintf(a.Stdout, "size:  %s\n", humanBytes(info.Bytes))
 		if info.Errors > 0 {
 			fmt.Fprintf(a.Stdout, "unreadable: %d entr(ies) skipped\n", info.Errors)
+		}
+		printf := func(format string, args ...any) { fmt.Fprintf(a.Stdout, format, args...) }
+		if info.Runs == 0 && info.Files == 0 {
+			printf("\n%s\n", st.Dim("Nothing cached yet: run `rnv` to populate it."))
+		} else {
+			printf("\n%s\n", st.Dim("Reclaim space with `rnv cache prune --max-age 168h` or `--max-size <bytes>`."))
 		}
 		return ExitOK
 	}
@@ -443,6 +457,19 @@ func (a *App) debugf(format string, args ...any) {
 //
 // This is a character-device heuristic, not a full isatty: a pty and a real
 // console both report as character devices, which is what callers need.
+// devNullInfo is resolved once: the device does not change during a run, and the
+// terminal check runs for every colored line decision.
+var (
+	devNullOnce sync.Once
+	devNullInfo os.FileInfo
+	devNullErr  error
+)
+
+func devNullStat() (os.FileInfo, error) {
+	devNullOnce.Do(func() { devNullInfo, devNullErr = os.Stat(os.DevNull) })
+	return devNullInfo, devNullErr
+}
+
 func defaultIsTerminal(w io.Writer) bool {
 	f, ok := w.(*os.File)
 	if !ok {
@@ -452,7 +479,7 @@ func defaultIsTerminal(w io.Writer) bool {
 	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
 		return false
 	}
-	if devNull, err := os.Stat(os.DevNull); err == nil && os.SameFile(info, devNull) {
+	if devNull, err := devNullStat(); err == nil && os.SameFile(info, devNull) {
 		return false
 	}
 	return true

@@ -1,13 +1,16 @@
 package report
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func okReader(content string) func(int64) (io.ReadCloser, error) {
@@ -150,6 +153,77 @@ func TestForceExportReplacesCleanly(t *testing.T) {
 		if strings.Contains(e.Name(), ".rnv-old-") || strings.HasPrefix(e.Name(), ".rnv-export-") {
 			t.Fatalf("leftover staging directory %s", e.Name())
 		}
+	}
+}
+
+func TestExportWorkersClamps(t *testing.T) {
+	cases := []struct {
+		given, want int
+	}{
+		{0, defaultExportConcurrency},
+		{-3, defaultExportConcurrency},
+		{1, 1},
+		{4, 4},
+		{maxExportConcurrency, maxExportConcurrency},
+		{maxExportConcurrency + 100, maxExportConcurrency},
+	}
+	for _, tc := range cases {
+		if got := (ExportOptions{Concurrency: tc.given}).workers(); got != tc.want {
+			t.Fatalf("workers(%d) = %d, want %d", tc.given, got, tc.want)
+		}
+	}
+}
+
+// The parsed --concurrency must reach the exporter: it used to be a hardcoded
+// constant, so the flag changed nothing.
+func TestExportHonoursConcurrency(t *testing.T) {
+	var inFlight, peak int32
+	record := func() {
+		n := atomic.AddInt32(&inFlight, 1)
+		for {
+			p := atomic.LoadInt32(&peak)
+			if n <= p || atomic.CompareAndSwapInt32(&peak, p, n) {
+				return
+			}
+		}
+	}
+	reader := func(int64) (io.ReadCloser, error) {
+		record()
+		// Hold the slot long enough for an unbounded exporter to overlap.
+		time.Sleep(15 * time.Millisecond)
+		atomic.AddInt32(&inFlight, -1)
+		return io.NopCloser(strings.NewReader("log line\n")), nil
+	}
+	if _, err := Write(buildFixture(t), ExportOptions{
+		Dir:         filepath.Join(t.TempDir(), "out"),
+		Concurrency: 1,
+		Read:        reader,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&peak); got != 1 {
+		t.Fatalf("peak concurrent reads = %d, want 1", got)
+	}
+}
+
+// metadata.json is streamed through an encoder rather than marshaled whole, so
+// the on-disk bytes must stay exactly what Report.JSON produces.
+func TestExportMetadataMatchesJSON(t *testing.T) {
+	rep := buildFixture(t)
+	target := filepath.Join(t.TempDir(), "out")
+	if _, err := Write(rep, ExportOptions{Dir: target, Read: okReader("windows\n")}); err != nil {
+		t.Fatal(err)
+	}
+	want, err := rep.JSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(target, "metadata.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("metadata.json drifted from Report.JSON:\nwant %s\ngot  %s", want, got)
 	}
 }
 

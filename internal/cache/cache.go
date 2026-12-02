@@ -12,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -51,7 +53,22 @@ func DefaultDir(override string) (string, error) {
 // New returns a store rooted at root.
 func New(root string) *Store { return &Store{Root: root} }
 
+// sanitizeCache memoizes sanitize. Every RunDir, LogDir, LogPath and runFile
+// call resolves two components, and the lossy branch costs a SHA-256 each time,
+// while the inputs are a small and stable set (an owner and a repository name).
+// The map therefore stays tiny, and a hit is a single map load.
+var sanitizeCache sync.Map // string -> string
+
 func sanitize(part string) string {
+	if cached, ok := sanitizeCache.Load(part); ok {
+		return cached.(string)
+	}
+	s := sanitizeUncached(part)
+	sanitizeCache.Store(part, s)
+	return s
+}
+
+func sanitizeUncached(part string) string {
 	var b strings.Builder
 	for _, r := range part {
 		switch {
@@ -75,7 +92,7 @@ func sanitize(part string) string {
 		// "", ".", ".." and friends name nothing and could traverse.
 		return "_" + shortHash(part)
 	}
-	if isWindowsReservedName(s) {
+	if fsutil.IsWindowsReservedName(s) {
 		s = "_" + s
 	}
 	// The component is either lossy (the sanitized form differs from a plain
@@ -113,26 +130,6 @@ func shortenWithHash(s, hash string) string {
 		}
 	}
 	return s + suffix
-}
-
-// isWindowsReservedName reports whether s names a reserved Windows device. The
-// reserves apply with an extension too: NUL.txt is still NUL.
-func isWindowsReservedName(s string) bool {
-	base := s
-	if i := strings.IndexByte(base, '.'); i >= 0 {
-		base = base[:i]
-	}
-	switch base {
-	case "con", "prn", "aux", "nul":
-		return true
-	}
-	if len(base) == 4 {
-		prefix := base[:3]
-		if (prefix == "com" || prefix == "lpt") && base[3] >= '1' && base[3] <= '9' {
-			return true
-		}
-	}
-	return false
 }
 
 // RunDir is the directory holding one attempt of a run.
@@ -442,6 +439,8 @@ func (s *Store) saveIndex(runs []runMeta) {
 
 func (s *Store) Prune(opt PruneOptions) (PruneResult, error) {
 	var res PruneResult
+	s.sweepTrash()
+	s.sweepDownloadTemp()
 	runsDir := filepath.Join(s.Root, Version)
 	owners, err := os.ReadDir(runsDir)
 	if err != nil {
@@ -496,13 +495,13 @@ type pruneScan struct {
 }
 
 // scanRuns collects the run directories to consider. The index is used only when
-// it accounts for every run directory on disk: a count mismatch means a run was
-// added since the snapshot, so the picture is rebuilt by walking instead. Stale
-// sizes in a matching index can only under-evict, never over-evict.
+// it accounts for every run directory on disk: a mismatch means the snapshot is
+// stale, so the picture is rebuilt by walking instead. Stale sizes in a matching
+// index can only under-evict, never over-evict.
 func (s *Store) scanRuns(runsDir string, owners []os.DirEntry) ([]runMeta, pruneScan, error) {
 	var scan pruneScan
 	if idx, ok := s.loadIndex(); ok {
-		if onDisk := countRunDirs(runsDir, owners); onDisk == len(idx.Runs) {
+		if indexMatchesDisk(idx, runPathsOnDisk(runsDir, owners)) {
 			runs := make([]runMeta, 0, len(idx.Runs))
 			for _, e := range idx.Runs {
 				if !fsutil.Exists(e.Path) {
@@ -587,10 +586,10 @@ func (s *Store) walkRuns(runsDir string, owners []os.DirEntry, scan *pruneScan) 
 	return runs, nil
 }
 
-// countRunDirs counts run directories cheaply (directory entries only, no file
-// walk), which is what validates an index snapshot.
-func countRunDirs(runsDir string, owners []os.DirEntry) int {
-	n := 0
+// runPathsOnDisk lists every run directory path using directory entries only
+// (no file walk), which is what validates an index snapshot.
+func runPathsOnDisk(runsDir string, owners []os.DirEntry) map[string]struct{} {
+	paths := make(map[string]struct{})
 	for _, owner := range owners {
 		if !owner.IsDir() {
 			continue
@@ -604,18 +603,35 @@ func countRunDirs(runsDir string, owners []os.DirEntry) int {
 			if !repo.IsDir() {
 				continue
 			}
-			entries, err := os.ReadDir(filepath.Join(ownerDir, repo.Name()))
+			repoDir := filepath.Join(ownerDir, repo.Name())
+			entries, err := os.ReadDir(repoDir)
 			if err != nil {
 				continue
 			}
 			for _, entry := range entries {
 				if entry.IsDir() {
-					n++
+					paths[filepath.Join(repoDir, entry.Name())] = struct{}{}
 				}
 			}
 		}
 	}
-	return n
+	return paths
+}
+
+// indexMatchesDisk reports whether a snapshot describes exactly the run
+// directories present on disk. Membership matters, not just cardinality: one run
+// added and another removed leaves the count unchanged, and a count-only check
+// would then reuse a snapshot that has never heard of the new run.
+func indexMatchesDisk(idx cacheIndex, onDisk map[string]struct{}) bool {
+	if len(idx.Runs) != len(onDisk) {
+		return false
+	}
+	for _, entry := range idx.Runs {
+		if _, ok := onDisk[entry.Path]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // sweepOrphanBodies removes log bodies with no record beside them. A record
@@ -666,6 +682,11 @@ func scanRun(runDir string) (runMeta, error) {
 		if d.IsDir() {
 			return nil
 		}
+		// Only regular files count, which is what fsutil.DirSize reports: the
+		// snapshot feeds Info, and both paths must describe one cache the same way.
+		if !d.Type().IsRegular() {
+			return nil
+		}
 		info, infoErr := d.Info()
 		if infoErr != nil {
 			return nil
@@ -685,6 +706,108 @@ func scanRun(runDir string) (runMeta, error) {
 		meta.at = entry.CachedAt
 	}
 	return meta, nil
+}
+
+// trashRetention is how long a detached run directory may sit in trash/ before
+// the next prune sweeps it. removeRunDir renames before deleting so a concurrent
+// reader never sees a half-removed tree; when the delete itself then fails (a
+// locked file on Windows, a full disk), the bytes must not stay forever while
+// the cache reports them as reclaimed.
+const trashRetention = time.Hour
+
+// trashDetachedAt recovers when a trash entry was detached. removeRunDir stamps
+// the destination name with UnixNano for exactly this reason: a rename preserves
+// the moved directory's own mtime, which records when the run was last written
+// rather than when it was detached. Using the mtime would sweep an old run the
+// instant its delete failed, while a recently written run would keep its bytes
+// for an hour after the detachment that was supposed to be retried.
+func trashDetachedAt(name string) (time.Time, bool) {
+	i := strings.IndexByte(name, '-')
+	if i <= 0 {
+		return time.Time{}, false
+	}
+	nanos, err := strconv.ParseInt(name[:i], 10, 64)
+	if err != nil || nanos <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(0, nanos), true
+}
+
+// sweepTrash deletes detached run directories older than trashRetention. It is
+// best effort: an empty or unreadable trash directory is not an error, and a
+// failure to remove one entry just leaves it for the next pass.
+func (s *Store) sweepTrash() {
+	trashRoot := filepath.Join(s.Root, "trash")
+	holders, err := os.ReadDir(trashRoot)
+	if err != nil {
+		return
+	}
+	for _, holder := range holders {
+		if !holder.IsDir() {
+			continue
+		}
+		holderDir := filepath.Join(trashRoot, holder.Name())
+		entries, err := os.ReadDir(holderDir)
+		if err != nil {
+			continue
+		}
+		empty := true
+		for _, entry := range entries {
+			detachedAt, ok := trashDetachedAt(entry.Name())
+			if !ok {
+				info, infoErr := entry.Info()
+				if infoErr != nil {
+					empty = false
+					continue
+				}
+				detachedAt = info.ModTime()
+			}
+			if time.Since(detachedAt) < trashRetention {
+				empty = false
+				continue
+			}
+			if os.RemoveAll(filepath.Join(holderDir, entry.Name())) != nil {
+				empty = false
+			}
+		}
+		// Drop the per-process holder once it holds nothing, so cleared caches do
+		// not accumulate empty directories.
+		if empty {
+			os.Remove(holderDir)
+		}
+	}
+}
+
+// downloadTempRetention is how long an abandoned download staging file may sit
+// in tmp/ before the next prune sweeps it. It is far longer than
+// trashRetention on purpose: a single log may legitimately take a while on a
+// slow connection, and deleting a file that is still being written would make
+// the download's final rename fail with ENOENT. A day matches the staging sweep
+// in report export.
+const downloadTempRetention = 24 * time.Hour
+
+// sweepDownloadTemp removes abandoned download staging files. Retrieval creates
+// its temporary file under <root>/tmp and removes it on every error path, but a
+// killed process leaves one behind, and nothing else ever looks at that
+// directory: without a sweep the bytes stay forever and never appear in Info.
+func (s *Store) sweepDownloadTemp() {
+	tmpDir := filepath.Join(s.Root, "tmp")
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-downloadTempRetention)
+	for _, entry := range entries {
+		// A directory here is not a download staging file; leave it alone.
+		if entry.IsDir() {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		os.Remove(filepath.Join(tmpDir, entry.Name()))
+	}
 }
 
 // removeRunDir detaches a run directory with a rename before deleting it, so a
@@ -724,6 +847,18 @@ type Info struct {
 // Info walks the cache and reports its size.
 func (s *Store) Info() (Info, error) {
 	info := Info{Root: s.Root}
+	// Detached run directories and abandoned download staging files are part of
+	// the footprint: a prune that failed to delete one must not make the cache
+	// look smaller than the disk says it is. Counted first so an otherwise empty
+	// cache still reports them.
+	for _, sub := range []string{"trash", "tmp"} {
+		files, bytes, err := fsutil.DirSize(filepath.Join(s.Root, sub))
+		if err != nil {
+			info.Errors++
+		}
+		info.Files += files
+		info.Bytes += bytes
+	}
 	runsDir := filepath.Join(s.Root, Version)
 	owners, err := os.ReadDir(runsDir)
 	if err != nil {
@@ -731,6 +866,17 @@ func (s *Store) Info() (Info, error) {
 			return info, nil
 		}
 		return info, err
+	}
+	// A snapshot that covers exactly the run directories on disk turns the
+	// summary into one file read instead of a full walk of every cached log. The
+	// membership check keeps this from reporting a cache it has never seen.
+	if idx, ok := s.loadIndex(); ok && indexMatchesDisk(idx, runPathsOnDisk(runsDir, owners)) {
+		info.Runs = len(idx.Runs)
+		for _, entry := range idx.Runs {
+			info.Files += entry.Files
+			info.Bytes += entry.Size
+		}
+		return info, nil
 	}
 	for _, owner := range owners {
 		if !owner.IsDir() {

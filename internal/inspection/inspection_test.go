@@ -67,6 +67,160 @@ func TestFilterCap(t *testing.T) {
 	}
 }
 
+// The prefilter must never change which lines match. It relies on regexp's
+// documented LiteralPrefix contract ("must begin any match"), and a wrong guess
+// silently drops matches, which is the worst possible bug in a log search. The
+// case-insensitive patterns here exist to prove the prefix is only used when it
+// really is a literal every match contains.
+func TestPrefilterIsSound(t *testing.T) {
+	corpus := []string{
+		"error: boom",
+		"ERROR: BOOM",
+		"Error: mixed",
+		"timeout after 30s",
+		"panic: runtime error",
+		"step 1 ok",
+		"failed to connect",
+		"a",
+		"",
+		"prefix ERROR suffix",
+		"errors everywhere",
+		"some error: bad thing",
+	}
+	lines := make([]Line, len(corpus))
+	var stream strings.Builder
+	for i, text := range corpus {
+		lines[i] = Line{Number: i + 1, Text: text}
+		stream.WriteString(text)
+		stream.WriteByte('\n')
+	}
+	patterns := []string{
+		"error",
+		"(?i)error",
+		"error|timeout",
+		"ERROR",
+		"error: \\w+",
+		"panic: .*",
+		"(?i)boom",
+		"^error",
+		"fail(ed|ure)?",
+		"[Ee]rror",
+		"err.*",
+		"some error: bad",
+	}
+	for _, src := range patterns {
+		re := regexp.MustCompile(src)
+		want := 0
+		for _, ln := range lines {
+			if re.MatchString(ln.Text) {
+				want++
+			}
+		}
+		if got := Filter(lines, FilterOptions{Pattern: re}); got.MatchCount != want {
+			t.Fatalf("pattern %q: in-memory count = %d, plain = %d", src, got.MatchCount, want)
+		}
+		fr, err := StreamFilter(strings.NewReader(stream.String()), FilterOptions{Pattern: re}, DefaultMaxLineBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fr.MatchCount != want {
+			t.Fatalf("pattern %q: streaming count = %d, plain = %d", src, fr.MatchCount, want)
+		}
+	}
+}
+
+// The optimisation must actually engage for patterns that have a literal prefix,
+// and stay out of the way when they do not.
+func TestPrefilterEngagesOnlyWithLiteralPrefix(t *testing.T) {
+	if got := literalPrefix(regexp.MustCompile(`some error: \w+`)); len(got) == 0 {
+		t.Fatal("a prefixed pattern produced no prefilter, so the fast path is dead code")
+	}
+	if got := literalPrefix(regexp.MustCompile("error|timeout")); got != nil {
+		t.Fatalf("an alternation of literals produced prefilter %q, which is unsound", got)
+	}
+	if got := literalPrefix(regexp.MustCompile(`\d+ errors`)); got != nil {
+		t.Fatalf("a class-led pattern produced prefilter %q, which is unsound", got)
+	}
+	// An anchored pattern still starts every match with its literal, so the
+	// prefix is sound there too — merely less selective, since the anchor is
+	// left to the engine.
+	if got := literalPrefix(regexp.MustCompile("^step")); len(got) == 0 {
+		t.Fatal("an anchored literal produced no prefilter")
+	}
+}
+
+// A top-level alternation of literals is matched by byte search instead of the
+// engine, which is the common `--grep "error|fail|panic"` case. The extraction is
+// structural: every form whose meaning is not exactly "contains one of these"
+// must be declined.
+func TestAlternationLiteralsExtraction(t *testing.T) {
+	engaged := []string{
+		"error|timeout",
+		"fail|panic|boom",
+		"foo|bar",
+		"错误|失败",
+	}
+	for _, src := range engaged {
+		if lits := alternationLiterals(regexp.MustCompile(src)); len(lits) < 2 {
+			t.Fatalf("%q: extracted %#v, want at least two literals", src, lits)
+		}
+	}
+	declined := []string{
+		"(?i)error|timeout", // case folding is not a byte match
+		"error|",            // an empty branch matches every line
+		"(error|timeout)",   // grouped but semantically equal: still decline
+		"error|.*",
+		"^error|timeout",
+		"err(or)?|timeout",
+		"error|timeout+",
+		"[Ee]rror|timeout",
+	}
+	for _, src := range declined {
+		if lits := alternationLiterals(regexp.MustCompile(src)); lits != nil {
+			t.Fatalf("%q: extracted %#v, want the engine to keep it", src, lits)
+		}
+	}
+}
+
+// The literal-alternation path must agree with the engine on every line.
+func TestAlternationLiteralsMatchEngine(t *testing.T) {
+	corpus := []string{
+		"an error happened",
+		"ERROR: loud",
+		"a timeout occurred",
+		"panic: nil map",
+		"nothing to see",
+		"",
+		"errors and timeouts both",
+	}
+	var stream strings.Builder
+	lines := make([]Line, len(corpus))
+	for i, text := range corpus {
+		lines[i] = Line{Number: i + 1, Text: text}
+		stream.WriteString(text)
+		stream.WriteByte('\n')
+	}
+	for _, src := range []string{"error|timeout", "panic|error", "错误|失败", "absent|missing"} {
+		re := regexp.MustCompile(src)
+		want := 0
+		for _, ln := range lines {
+			if re.MatchString(ln.Text) {
+				want++
+			}
+		}
+		if got := Filter(lines, FilterOptions{Pattern: re}); got.MatchCount != want {
+			t.Fatalf("pattern %q: in-memory count = %d, engine = %d", src, got.MatchCount, want)
+		}
+		fr, err := StreamFilter(strings.NewReader(stream.String()), FilterOptions{Pattern: re}, DefaultMaxLineBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fr.MatchCount != want {
+			t.Fatalf("pattern %q: streaming count = %d, engine = %d", src, fr.MatchCount, want)
+		}
+	}
+}
+
 func TestExtractErrors(t *testing.T) {
 	content := []byte(`setting up
 ##[error]Process completed with exit code 1

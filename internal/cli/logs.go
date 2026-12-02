@@ -165,13 +165,22 @@ func (a *App) printRawLog(opt Options, res retrieval.JobResult) {
 	}
 	defer f.Close()
 
+	// An empty log is a legitimate outcome (a job that produced no output), but
+	// printing nothing at all is indistinguishable from a silent failure.
+	if info, statErr := f.Stat(); statErr == nil && info.Size() == 0 {
+		a.errorf("rnv: %s: log is empty", res.Job.Name)
+		return
+	}
+
 	if opt.Limit > 0 {
 		a.printFirstLines(f, res, opt.Limit)
 		return
 	}
 
 	tail := &fsutil.LastByteWriter{W: a.Stdout}
-	if _, err := io.CopyBuffer(tail, f, make([]byte, fsutil.CopyBufferSize)); err != nil {
+	buf := fsutil.GetBuffer()
+	defer fsutil.PutBuffer(buf)
+	if _, err := io.CopyBuffer(tail, f, buf); err != nil {
 		a.errorf("rnv: cannot read log for %s: %v", res.Job.Name, err)
 		return
 	}
@@ -179,6 +188,11 @@ func (a *App) printRawLog(opt Options, res retrieval.JobResult) {
 		fmt.Fprintln(a.Stdout)
 	}
 }
+
+// stdoutNewline is written once per emitted log line, so it is shared rather
+// than allocated per line: a --limit 100000 run over a large log would otherwise
+// create a heap object per line.
+var stdoutNewline = []byte{'\n'}
 
 // printFirstLines streams at most limit lines and reports on stderr whether more
 // remain. It reads the log once: the line after the last emitted one is the only
@@ -205,7 +219,7 @@ func (a *App) printFirstLines(f *os.File, res retrieval.JobResult, limit int) {
 			writeErr = true
 			return false
 		}
-		if _, err := a.Stdout.Write([]byte{'\n'}); err != nil {
+		if _, err := a.Stdout.Write(stdoutNewline); err != nil {
 			writeErr = true
 			return false
 		}
@@ -339,6 +353,7 @@ func (a *App) cmdExport(ctx context.Context, opt Options, client *github.Client,
 	summary, writeErr := report.Write(rep, report.ExportOptions{
 		Dir:         target,
 		Force:       opt.Force,
+		Concurrency: opt.Concurrency,
 		SingleJobID: singleID,
 		Read:        a.logReader(store, resolved),
 		Protected:   []string{store.Root},
@@ -373,8 +388,11 @@ func (a *App) printExportSummary(rep *report.Report, sum report.ExportSummary, o
 		fmt.Fprintf(a.Stdout, "%s\n", data)
 		return
 	case "llm":
+		// The report is the whole stdout payload for this format: returning here
+		// keeps the human summary below off the report's stream.
 		a.errorf("rnv: wrote %d files to %s", len(sum.Files), sum.Path)
 		rep.WriteLLM(a.Stdout)
+		return
 	default:
 	}
 	if sum.Single {

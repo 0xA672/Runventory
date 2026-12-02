@@ -28,6 +28,17 @@ func (s Style) paint(code, text string) string {
 	return code + text + ansiReset
 }
 
+// Bold, Dim, Good, Bad, Warn and Accent decorate text for the CLI's own output.
+// Like every Style method they return the plain text when color is off, so a
+// plain or redirected stream stays byte-identical to the uncolored form and
+// color never carries meaning on its own.
+func (s Style) Bold(text string) string   { return s.paint(ansiBold, text) }
+func (s Style) Dim(text string) string    { return s.paint(ansiDim, text) }
+func (s Style) Good(text string) string   { return s.paint(ansiGreen, text) }
+func (s Style) Bad(text string) string    { return s.paint(ansiRed, text) }
+func (s Style) Warn(text string) string   { return s.paint(ansiYellow, text) }
+func (s Style) Accent(text string) string { return s.paint(ansiCyan, text) }
+
 // ConclusionLabel maps a conclusion (or status, when unfinished) to a short
 // upper-case label that is meaningful without color.
 func ConclusionLabel(conclusion, status string) string {
@@ -117,6 +128,9 @@ func (r *Report) WriteText(w io.Writer, st Style) {
 			}
 			printf("%s\n", line)
 		}
+		if summary := jobSummary(r.Jobs); summary != "" {
+			printf("  %s\n", st.paint(ansiDim, summary))
+		}
 	}
 
 	failedSteps := false
@@ -161,6 +175,43 @@ func (r *Report) WriteText(w io.Writer, st Style) {
 		printf("Use `rnv logs --failed` to inspect failures.\n")
 	}
 	printf("Use `rnv export` to save the complete report.\n")
+}
+
+// jobSummary renders the counts worth seeing at a glance, omitting empty
+// categories: a green run reads as "3 passed" instead of a row of zeros, and a
+// mixed run still shows what went wrong first.
+func jobSummary(jobs []Job) string {
+	var passed, failed, notRun, other int
+	for _, j := range jobs {
+		switch j.Conclusion {
+		case "success":
+			passed++
+		case "failure", "timed_out", "startup_failure":
+			failed++
+		case "skipped", "cancelled":
+			notRun++
+		default:
+			// Everything else is still a listed job: neutral, action_required, the
+			// empty conclusion a job carries while it is running, or a conclusion
+			// GitHub adds later. Dropping them would make the counts disagree with
+			// the job list above.
+			other++
+		}
+	}
+	parts := make([]string, 0, 4)
+	if passed > 0 {
+		parts = append(parts, fmt.Sprintf("%d passed", passed))
+	}
+	if failed > 0 {
+		parts = append(parts, fmt.Sprintf("%d failed", failed))
+	}
+	if notRun > 0 {
+		parts = append(parts, fmt.Sprintf("%d not run", notRun))
+	}
+	if other > 0 {
+		parts = append(parts, fmt.Sprintf("%d other", other))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func completenessNote(r *Report) string {

@@ -73,6 +73,12 @@ func SafeEntryName(name string) error {
 		if part == ".." {
 			return fmt.Errorf("path traversal in %q", name)
 		}
+		// A name Windows cannot represent would fail at extraction time on that
+		// platform and silently alias a device elsewhere. Log archives never need
+		// one, so reject it here rather than at the writer.
+		if fsutil.IsWindowsReservedName(part) {
+			return fmt.Errorf("reserved device name %q in %q", part, name)
+		}
 	}
 	return nil
 }
@@ -200,6 +206,9 @@ func (c *capWriter) writeSeparator(p []byte) error {
 	}
 	m, err := c.w.Write(p)
 	c.sepLeft -= int64(m)
+	if err != nil {
+		c.err = err
+	}
 	return err
 }
 
@@ -221,6 +230,9 @@ func (c *capWriter) Write(p []byte) (int, error) {
 	c.totalLeft -= int64(m)
 	c.entryBytes += int64(m)
 	if err != nil {
+		// A failed underlying write is terminal: recording it keeps later calls
+		// from writing into a stream that already reported failure.
+		c.err = err
 		return m, err
 	}
 	switch {
@@ -272,8 +284,10 @@ func ExtractTo(dst io.Writer, path string, lim Limits) (Stats, error) {
 		// written into dst within MaxTotalBytes + MaxEntries.
 		sepLeft: int64(lim.MaxEntries) + 1,
 	}
-	// One buffer for every entry: otherwise io.Copy allocates a buffer per entry.
-	buf := make([]byte, fsutil.CopyBufferSize)
+	// One pooled buffer for every entry: otherwise io.Copy allocates a buffer per
+	// entry, and every extraction of the same size pays for it again.
+	buf := fsutil.GetBuffer()
+	defer fsutil.PutBuffer(buf)
 
 	for _, f := range zr.File {
 		// A directory entry (or one whose trailing separator marks it as such)

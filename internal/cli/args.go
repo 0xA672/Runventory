@@ -166,6 +166,11 @@ func ParseArgs(args []string) (Options, error) {
 					}
 					i++
 					val = args[i]
+				} else if val == "" && name != "grep" {
+					// `--out=` used to clear the value, and normalize then filled in
+					// the default: the user asked for one path and got another. An
+					// empty --grep is a valid pattern (it matches every line).
+					return opt, fmt.Errorf("flag --%s needs a value", name)
 				}
 				if err := setValue(&opt, name, val); err != nil {
 					return opt, err
@@ -188,7 +193,11 @@ func ParseArgs(args []string) (Options, error) {
 				opt.Out = args[i]
 				opt.mark("out")
 			case strings.HasPrefix(a, "-o="):
-				opt.Out = strings.TrimPrefix(a, "-o=")
+				val := strings.TrimPrefix(a, "-o=")
+				if val == "" {
+					return opt, fmt.Errorf("flag -o needs a value")
+				}
+				opt.Out = val
 				opt.mark("out")
 			case strings.HasPrefix(a, "-o") && len(a) > 2:
 				// Attached form, symmetric with --out=PATH: -olog.txt.
@@ -221,6 +230,11 @@ func (o *Options) mark(name string) {
 	}
 	o.seen[name] = true
 }
+
+// maxContextLines bounds --context. The streaming filter keeps that many lines
+// before each match, so an unbounded value is a memory request, not a display
+// preference; no real log inspection needs more than this.
+const maxContextLines = 1000
 
 // commandOnlyFlags maps each command-specific flag to the commands that honour
 // it; every other flag is global. Silently ignoring a flag the command cannot
@@ -314,6 +328,9 @@ func setValue(opt *Options, name, val string) error {
 		n, err := strconv.Atoi(val)
 		if err != nil || n < 0 {
 			return fmt.Errorf("--context expects a non-negative integer, got %q", val)
+		}
+		if n > maxContextLines {
+			return fmt.Errorf("--context is limited to %d lines, got %d", maxContextLines, n)
 		}
 		opt.ContextLines = n
 	case "limit":
@@ -506,6 +523,15 @@ Usage:
   rnv export [flags]          Write a complete report directory
   rnv cache [info|clear]      Inspect or clear the local cache
 
+Examples:
+  rnv                                   Summarize the latest run on this branch
+  rnv 12345678                          Summarize a specific run
+  rnv jobs --failed                     List only the jobs that failed
+  rnv logs --failed --limit 200         Read failing logs, capped at 200 lines
+  rnv logs --grep "error|timeout"       Search every log for either word
+  rnv export -o /tmp/ci --format llm    Save a report and print it as LLM evidence
+  rnv cache prune --max-age 168h        Drop runs untouched for a week
+
 Selection:
   --repo owner/name      Repository override (default: detected from git)
   --branch <name>        Restrict to a branch (default: current branch)
@@ -519,7 +545,7 @@ Selection:
 Inspection:
   --job <name|id>        Restrict to one job
   --grep <pattern>       Search log contents line by line (RE2 syntax)
-  --context <n>          Lines of context around --grep matches
+  --context <n>          Lines of context around --grep matches (0-1000)
   --limit <n>            Cap printed lines, 0 meaning no cap (truncation is reported)
 
 Output:

@@ -147,9 +147,10 @@ Other rules:
 - A file that cannot be fully retrieved is reported by name and reason.
 - Downloads and extracted content are streamed to disk, bounded by `--max-log-bytes`
   (default 256 MiB) at both stages.
-- Bounded concurrency (`--concurrency`, 1–8, default 4) and bounded retries; server
-  `Retry-After` / `X-RateLimit-Reset` guidance is respected, but a wait longer than the
-  cap becomes a rate-limit error instead of hanging.
+- Bounded concurrency (`--concurrency`, 1–8, default 4) for both log downloads and the
+  export worker pool, plus bounded retries; server `Retry-After` / `X-RateLimit-Reset`
+  guidance is respected, but a wait longer than the cap becomes a rate-limit error instead
+  of hanging.
 - Only a `complete` cache record counts as a cache hit; partial, missing, failed and
   unknown states are fetched again.
 - One job's failure never aborts the others: download errors, store errors and unsafe
@@ -170,6 +171,10 @@ Other rules:
 - `--limit N` caps printed lines. Truncation is always announced on stderr with the
   number of lines shown, the total and the full log location. Filtered output never
   replaces the preserved log.
+- `--context N` is bounded at 1000 lines. It sizes the per-match sample held in memory, so
+  an unbounded value would be a memory request rather than a display preference.
+- A retrieved log with no content prints nothing on stdout and says so on stderr, so an
+  empty job is distinguishable from a silent failure.
 
 ---
 
@@ -251,11 +256,17 @@ Default location: the OS user cache directory (`%LocalAppData%\rnv` on Windows,
 `RNV_CACHE_DIR` or `--cache-dir`.
 
 ```text
-<cache>/v1/<owner>/<repo>/<run-id>-<attempt>/
+<cache>/v3/<owner>/<repo>/<run-id>-<attempt>/
 ├── run.json
 ├── jobs.json
 └── jobs/<job-id>.log + <job-id>.json
 ```
+
+Alongside the run tree sit three auxiliary entries: `v3/index.json` (a run-size snapshot
+that `prune` and `info` use as an accelerator), `trash/` (run directories a prune has
+detached but not yet deleted) and `tmp/` (in-flight download staging). The index is only
+trusted when its path set matches the run directories actually on disk; otherwise the
+cache is walked.
 
 - Run and job metadata is cached only for completed runs, so in-progress data is never
   stale.
@@ -264,14 +275,19 @@ Default location: the OS user cache directory (`%LocalAppData%\rnv` on Windows,
 - `--refresh` bypasses caches and re-downloads.
 - Negative results (missing/failed logs) are not cached, so they are retried next time.
 - Cache files are `0600` and directories `0700`, matching the sensitivity of CI logs.
-- `rnv cache info` prints location, run count, file count and size.
-- `rnv cache clear` removes only `<cache>/v2`, and refuses to run when the cache
-  directory is a filesystem root or contains the working directory.
-- Path components are case-folded and restricted to `[a-z0-9._-]`, so a
-  user-supplied `--repo Owner/Repo` finds the entries written under the API's
-  canonical casing, and no name can become a Windows device name (`NUL`, `CON`,
-  `COM1`, …). Bumping the layout version invalidates entries written by an older
-  layout.
+- `rnv cache info` prints location, run count, file count and size. The size includes
+  `trash/` and `tmp/`, so it matches what the disk holds even after a failed deletion.
+- `rnv cache prune` evicts the oldest runs to satisfy `--max-size` / `--max-age`, drops
+  log bodies that have no record, and clears staging entries once they are provably
+  abandoned (`trash/` after an hour, `tmp/` after a day). Without a bound it only sweeps.
+- `rnv cache clear` removes only `<cache>/v3` (plus the staging directories), and refuses
+  to run when the cache directory is a filesystem root or contains the working directory.
+- Path components are case-folded, keep Unicode letters and digits, and gain a short
+  digest suffix whenever the transform is lossy or the name would exceed the component
+  limit, so a user-supplied `--repo Owner/Repo` finds the entries written under the API's
+  canonical casing and no two distinct names can share a directory. Windows device names
+  (`NUL`, `CON`, `COM1`, …) are prefixed rather than used. Bumping the layout version
+  invalidates entries written by an older layout.
 
 ---
 
@@ -314,6 +330,18 @@ The hot paths are streaming scans, and they are built to stay that way:
   rather than by re-opening and re-reading the temporary file.
 - **Metadata listing** (runs and jobs) returns in page order whether pages are
   walked serially or fetched concurrently.
+- **`--grep` pattern shapes** are recognized rather than guessed at: a pattern that is
+  nothing but a top-level alternation of plain literals (`error|fail|panic|timeout`) is
+  matched by vectorized byte search instead of the engine, and a pattern with a literal
+  prefix gets a byte-search fast reject before the engine runs. Both are derived
+  structurally from the parsed regexp (`regexp/syntax`), so anything with a group, anchor,
+  class, quantifier or case-fold flag stays with the engine. Tests cross-check both paths
+  against `regexp` line by line, so they change throughput only.
+- **Log-sized copies** share one pooled 256 KiB buffer instead of allocating per job or
+  per archive entry, and `metadata.json` is streamed through the JSON encoder into its
+  staging file rather than marshaled whole.
+- **`cache info` / `cache prune`** answer from the run snapshot when it matches the run
+  directories on disk, falling back to a walk otherwise.
 - `go test ./internal/inspection -bench .` exercises these paths.
 
 ---

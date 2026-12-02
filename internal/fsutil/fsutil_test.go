@@ -4,7 +4,9 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -122,6 +124,82 @@ func TestIsWithin(t *testing.T) {
 		if got := IsWithin(tc.path, tc.root); got != tc.want {
 			t.Fatalf("IsWithin(%q, %q) = %v, want %v", tc.path, tc.root, got, tc.want)
 		}
+	}
+}
+
+// linkDir creates a directory link, preferring a symlink and falling back to a
+// Windows junction, which needs no elevation. It reports whether the link exists.
+func linkDir(t *testing.T, target, link string) bool {
+	t.Helper()
+	if err := os.Symlink(target, link); err == nil {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		if err := exec.Command("cmd", "/c", "mklink", "/J", link, target).Run(); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// A protected directory reached through a link is the same location, not a
+// different one: the guard must compare resolved paths, not spellings.
+func TestGuardReplaceableThroughLink(t *testing.T) {
+	dir := t.TempDir()
+	cache := filepath.Join(dir, "cache")
+	if err := os.MkdirAll(cache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link-to-cache")
+	if !linkDir(t, cache, link) {
+		t.Skip("symlinks and junctions unavailable")
+	}
+	// The target is the link, the protected path is the real directory...
+	if err := GuardReplaceable(link, cache); err == nil {
+		t.Fatal("a link to a protected directory was accepted")
+	}
+	// ...and the reverse spelling must be refused just the same.
+	if err := GuardReplaceable(cache, link); err == nil {
+		t.Fatal("a protected directory spelled only through a link was accepted")
+	}
+	// An unrelated path under the same parent stays usable.
+	if err := GuardReplaceable(filepath.Join(dir, "report"), cache); err != nil {
+		t.Fatalf("unrelated target refused: %v", err)
+	}
+	// A tail that does not exist yet still resolves through the link above it,
+	// which is what an export target looks like.
+	if got, want := resolveExisting(filepath.Join(link, "report")), filepath.Join(cache, "report"); !samePathOrEqual(got, want) {
+		t.Fatalf("resolveExisting(link/report) = %q, want %q", got, want)
+	}
+}
+
+// samePathOrEqual compares two paths, tolerating the 8.3/case aliases that a
+// directory link can introduce on Windows.
+func samePathOrEqual(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ia, errA := os.Stat(a)
+	ib, errB := os.Stat(b)
+	return errA != nil || errB != nil || os.SameFile(ia, ib)
+}
+
+func TestCopyBufferPool(t *testing.T) {
+	b := GetBuffer()
+	if len(b) != CopyBufferSize {
+		t.Fatalf("buffer length = %d, want %d", len(b), CopyBufferSize)
+	}
+	b[0] = 'x'
+	PutBuffer(b)
+	// A recycled buffer is at least usable and correctly sized; its contents are
+	// deliberately unspecified.
+	if got := GetBuffer(); len(got) != CopyBufferSize {
+		t.Fatalf("recycled buffer length = %d, want %d", len(got), CopyBufferSize)
+	}
+	// Wrong-sized buffers are dropped instead of pinning memory in the pool.
+	PutBuffer(make([]byte, 8))
+	if got := GetBuffer(); len(got) != CopyBufferSize {
+		t.Fatalf("pool served a short buffer: %d", len(got))
 	}
 }
 

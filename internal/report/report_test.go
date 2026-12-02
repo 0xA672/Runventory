@@ -155,6 +155,26 @@ func TestLLMOutput(t *testing.T) {
 	}
 }
 
+// The summary sits directly under the job list, so its counts must add up to
+// that list. A job that is still running carries an empty conclusion, and a
+// conclusion GitHub adds later is unknown here: neither may vanish from the
+// counts.
+func TestJobSummaryAccountsForEveryJob(t *testing.T) {
+	jobs := []Job{
+		{Name: "passed", Conclusion: "success"},
+		{Name: "failed", Conclusion: "failure"},
+		{Name: "skipped", Conclusion: "skipped"},
+		{Name: "running", Conclusion: ""},
+		{Name: "future", Conclusion: "some_future_conclusion"},
+	}
+	got := jobSummary(jobs)
+	for _, want := range []string{"1 passed", "1 failed", "1 not run", "2 other"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("jobSummary = %q, missing %q", got, want)
+		}
+	}
+}
+
 func TestSlug(t *testing.T) {
 	cases := map[string]string{
 		"test-windows":       "test-windows",

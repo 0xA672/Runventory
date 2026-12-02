@@ -15,6 +15,7 @@ import (
 
 	"github.com/0xA672/rnv/internal/archive"
 	"github.com/0xA672/rnv/internal/cache"
+	"github.com/0xA672/rnv/internal/fsutil"
 	"github.com/0xA672/rnv/internal/github"
 )
 
@@ -229,7 +230,9 @@ func fetchOne(ctx context.Context, c *github.Client, store *cache.Store, repo gi
 	// kept while streaming rather than re-read from the temporary file later.
 	var magic [zipMagicLen]byte
 	head := &magicCapturingWriter{w: download, head: magic[:], n: &magicN}
-	written, copyErr := io.CopyBuffer(head, io.LimitReader(body, maxBytes+1), make([]byte, 64*1024))
+	buf := fsutil.GetBuffer()
+	written, copyErr := io.CopyBuffer(head, io.LimitReader(body, maxBytes+1), buf)
+	fsutil.PutBuffer(buf)
 	closeErr := download.Close()
 	if copyErr != nil {
 		jr.State = Failed
@@ -369,7 +372,9 @@ func streamToCache(src string, isZip bool, store *cache.Store, repo github.Repo,
 		if err != nil {
 			return stats, false, err
 		}
-		_, copyErr := io.CopyBuffer(counter, srcFile, make([]byte, 64*1024))
+		buf := fsutil.GetBuffer()
+		_, copyErr := io.CopyBuffer(counter, srcFile, buf)
+		fsutil.PutBuffer(buf)
 		srcFile.Close()
 		if copyErr != nil {
 			if errors.Is(copyErr, errTooLarge) {

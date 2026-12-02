@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/0xA672/rnv/internal/cache"
 	"github.com/0xA672/rnv/internal/discovery"
@@ -19,18 +20,29 @@ import (
 // cmdShow inspects the selected run and prints a summary.
 func (a *App) cmdShow(ctx context.Context, opt Options, client *github.Client, store *cache.Store, resolved discovery.Resolved, jobs []github.Job) int {
 	var (
-		results []retrieval.JobResult
-		res     *retrieval.Result
+		results  []retrieval.JobResult
+		res      *retrieval.Result
+		findings map[int64][]inspection.Finding
 	)
 	if !opt.NoLogs {
 		var err error
-		res, err = a.retrieve(ctx, opt, client, store, resolved, jobs)
+		res, findings, err = a.retrieveWithFindings(ctx, opt, client, store, resolved, jobs)
 		if err != nil {
 			return a.fail(err)
 		}
 		results = res.Jobs
 	}
-	rep := a.buildReport(resolved, jobs, results, a.extractFindings(opt, results))
+	rep := a.buildReport(resolved, jobs, results, findings)
+	if !a.jobsCachedAt.IsZero() && opt.Format == "text" {
+		age := time.Since(a.jobsCachedAt)
+		if age < 0 {
+			age = 0
+		}
+		// A cache hit is why the run printed instantly; saying so makes the
+		// --refresh decision the hint in fail() points at concrete.
+		a.errorf("rnv: job metadata cached %s ago; --refresh to re-fetch",
+			age.Round(time.Minute))
+	}
 	if code := a.writeReport(rep, opt); code != ExitOK {
 		return code
 	}
@@ -72,7 +84,7 @@ func (a *App) cmdJobs(_ context.Context, opt Options, _ *github.Client, _ *cache
 	run := resolved.Selection.Run
 	fmt.Fprintf(a.Stdout, "Run #%d attempt %d in %s — %s (%s)\n\n",
 		runNumberOf(run), run.Attempt, resolved.Repo, run.WorkflowLabel(), orUnknown(run.Conclusion))
-	var passed, failed, skipped, other int
+	var passed, failed, cancelled, skipped, other int
 	for _, j := range jobs {
 		badge := st.StatusBadge(j.Conclusion, j.Status)
 		line := fmt.Sprintf("  %s %s", badge, j.Name)
@@ -89,14 +101,16 @@ func (a *App) cmdJobs(_ context.Context, opt Options, _ *github.Client, _ *cache
 			passed++
 		case "failure", "timed_out", "startup_failure":
 			failed++
+		case "cancelled":
+			cancelled++
 		case "skipped":
 			skipped++
 		default:
 			other++
 		}
 	}
-	fmt.Fprintf(a.Stdout, "\n%d jobs: %d passed, %d failed, %d skipped, %d other\n",
-		len(jobs), passed, failed, skipped, other)
+	fmt.Fprintf(a.Stdout, "\n%d jobs: %d passed, %d failed, %d cancelled, %d skipped, %d other\n",
+		len(jobs), passed, failed, cancelled, skipped, other)
 	return a.checkConclusion(resolved, opt)
 }
 
@@ -107,7 +121,7 @@ func (a *App) cmdJob(ctx context.Context, opt Options, client *github.Client, st
 		return a.fail(err)
 	}
 	job := selected[0]
-	res, err := a.retrieve(ctx, opt, client, store, resolved, selected)
+	res, findings, err := a.retrieveWithFindings(ctx, opt, client, store, resolved, selected)
 	if err != nil {
 		return a.fail(err)
 	}
@@ -117,7 +131,7 @@ func (a *App) cmdJob(ctx context.Context, opt Options, client *github.Client, st
 		// error to scripts.
 		return a.fail(fmt.Errorf("retrieval returned no result for job %s", job.Name))
 	}
-	rep := a.buildReport(resolved, selected, res.Jobs, a.extractFindings(opt, res.Jobs))
+	rep := a.buildReport(resolved, selected, res.Jobs, findings)
 	jobReport := rep.Jobs[0]
 
 	if opt.Format == "json" {
@@ -195,50 +209,59 @@ func (a *App) printLogTail(logPath string, n int) {
 	}
 }
 
-// extractFindings streams retrieved logs and extracts heuristic error lines.
-// Jobs are scanned concurrently: each log is independent and a run can hold
-// dozens of multi-megabyte logs, so a serial scan is pure added latency. The
-// same --concurrency bound as retrieval is used, because both compete for the
-// same machine resources.
-//
-// By default only failed jobs are scanned: their logs carry the diagnostic value,
-// while a green run's logs are often its largest and least interesting share.
-// --findings all scans every retrieved log.
-func (a *App) extractFindings(opt Options, results []retrieval.JobResult) map[int64][]inspection.Finding {
-	out := make(map[int64][]inspection.Finding, len(results))
-	var (
-		mu  sync.Mutex
-		wg  sync.WaitGroup
-		sem = make(chan struct{}, findingsParallelism(opt))
-	)
-	for _, res := range results {
-		if !res.State.Retrieved() || res.Path == "" {
-			continue
-		}
-		if opt.Findings != FindingsAll && !conclusionFailed(res.Job.Conclusion) {
-			continue
-		}
-		wg.Add(1)
-		go func(res retrieval.JobResult) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			f, err := os.Open(res.Path)
-			if err != nil {
-				return
-			}
-			fs, err := inspection.StreamErrors(f, 50, inspection.DefaultMaxLineBytes)
-			f.Close()
-			if err != nil || len(fs) == 0 {
-				return
-			}
-			mu.Lock()
-			out[res.Job.ID] = fs
-			mu.Unlock()
-		}(res)
+// findingsScan extracts findings from logs as they land. Fetch calls add from
+// its download workers, so the scan overlaps the remaining downloads instead of
+// waiting for every log to reach disk and then re-reading them all: the disk
+// pass disappears and the scan cost hides inside the network wait.
+type findingsScan struct {
+	opt Options
+	mu  sync.Mutex
+	out map[int64][]inspection.Finding
+	wg  sync.WaitGroup
+	sem chan struct{}
+}
+
+func newFindingsScan(opt Options) *findingsScan {
+	return &findingsScan{
+		opt: opt,
+		out: make(map[int64][]inspection.Finding),
+		sem: make(chan struct{}, findingsParallelism(opt)),
 	}
-	wg.Wait()
-	return out
+}
+
+// add schedules a scan for one result. It is called from multiple download
+// goroutines, so it takes no shared lock outside the result map.
+func (f *findingsScan) add(res retrieval.JobResult) {
+	if !res.State.Retrieved() || res.Path == "" {
+		return
+	}
+	if f.opt.Findings != FindingsAll && !conclusionFailed(res.Job.Conclusion) {
+		return
+	}
+	f.wg.Add(1)
+	go func() {
+		defer f.wg.Done()
+		f.sem <- struct{}{}
+		defer func() { <-f.sem }()
+		file, err := os.Open(res.Path)
+		if err != nil {
+			return
+		}
+		fs, err := inspection.StreamErrors(file, 50, inspection.DefaultMaxLineBytes)
+		file.Close()
+		if err != nil || len(fs) == 0 {
+			return
+		}
+		f.mu.Lock()
+		f.out[res.Job.ID] = fs
+		f.mu.Unlock()
+	}()
+}
+
+// wait blocks until every scheduled scan finished and returns the findings.
+func (f *findingsScan) wait() map[int64][]inspection.Finding {
+	f.wg.Wait()
+	return f.out
 }
 
 // findingsParallelism returns a usable worker count for the findings scan.

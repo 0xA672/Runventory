@@ -294,14 +294,14 @@ func writeFullLog(path, jobsDir string, r *Report, written map[string]bool) (int
 			f.Close()
 			return 0, err
 		}
-		tail := &lastByteWriter{w: bw}
-		n, copyErr := io.Copy(tail, src)
+		tail := &fsutil.LastByteWriter{W: bw}
+		n, copyErr := io.CopyBuffer(tail, src, make([]byte, fsutil.CopyBufferSize))
 		src.Close()
 		if copyErr != nil {
 			f.Close()
 			return 0, copyErr
 		}
-		if n > 0 && tail.last != '\n' {
+		if n > 0 && tail.Last != '\n' {
 			bw.WriteByte('\n')
 		}
 	}
@@ -321,19 +321,6 @@ func writeFullLog(path, jobsDir string, r *Report, written map[string]bool) (int
 		return 0, err
 	}
 	return info.Size(), nil
-}
-
-type lastByteWriter struct {
-	w    io.Writer
-	last byte
-}
-
-func (l *lastByteWriter) Write(p []byte) (int, error) {
-	n, err := l.w.Write(p)
-	if n > 0 {
-		l.last = p[n-1]
-	}
-	return n, err
 }
 
 // commitDir moves the assembled report into place. When replacing, the old

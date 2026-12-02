@@ -378,6 +378,44 @@ func TestPruneSweepsOrphanBodiesOnly(t *testing.T) {
 	}
 }
 
+// The index must be an accelerator only: a second prune uses the snapshot, and a
+// run added after it invalidates the snapshot and falls back to a walk.
+func TestPruneIndexStaysCorrect(t *testing.T) {
+	store := New(t.TempDir())
+	repo := testRepo()
+	old := seedRun(t, store, repo, 1, time.Now().Add(-48*time.Hour), 64)
+
+	// First pass walks the cache and writes the index.
+	if _, err := store.Prune(PruneOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !fsutil.Exists(filepath.Join(store.Root, Version, indexName)) {
+		t.Fatal("the first prune did not write an index")
+	}
+
+	// Second pass may use the index: the oldest run is still evicted.
+	res, err := store.Prune(PruneOptions{MaxAge: 24 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Runs != 1 {
+		t.Fatalf("removed %d runs, want 1", res.Runs)
+	}
+	if _, err := os.Stat(old); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old run survived: %v", err)
+	}
+
+	// A run created after the snapshot changes the directory count, so the next
+	// prune must rebuild instead of trusting stale entries.
+	fresh := seedRun(t, store, repo, 2, time.Now(), 64)
+	if _, err := store.Prune(PruneOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("a run added after the snapshot was lost: %v", err)
+	}
+}
+
 func TestPruneOnEmptyCacheIsNoOp(t *testing.T) {
 	store := New(t.TempDir())
 	res, err := store.Prune(PruneOptions{MaxBytes: 1})
@@ -386,5 +424,29 @@ func TestPruneOnEmptyCacheIsNoOp(t *testing.T) {
 	}
 	if res != (PruneResult{}) {
 		t.Fatalf("res = %+v, want zero", res)
+	}
+}
+
+func TestRunETagRoundTrip(t *testing.T) {
+	store := New(t.TempDir())
+	repo := testRepo()
+	run := github.Run{ID: 5, Attempt: 2, Status: "completed", Conclusion: "success"}
+	if err := store.SaveRunWithETag(repo, run, `"abc123"`); err != nil {
+		t.Fatal(err)
+	}
+	got, tag, ok, err := store.LoadRunWithETag(repo, 5, 2)
+	if err != nil || !ok {
+		t.Fatalf("load: ok=%v err=%v", ok, err)
+	}
+	if got.ID != 5 || tag != `"abc123"` {
+		t.Fatalf("got run %+v etag %q", got, tag)
+	}
+	// The plain loaders must keep working and report no validator when none was
+	// stored (an older cache entry).
+	if err := store.SaveRun(repo, run); err != nil {
+		t.Fatal(err)
+	}
+	if _, tag, _, err := store.LoadRunWithETag(repo, 5, 2); err != nil || tag != "" {
+		t.Fatalf("etag after plain SaveRun = %q err=%v", tag, err)
 	}
 }

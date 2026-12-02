@@ -241,29 +241,47 @@ func (c *Client) doJSON(ctx context.Context, method, path string, out any) error
 // doJSONHeader is doJSON and also copies the final response headers into hdr
 // when non-nil. Pagination uses it to read the Link header.
 func (c *Client) doJSONHeader(ctx context.Context, method, path string, out any, hdr http.Header) error {
+	_, err := c.doJSONConditional(ctx, method, path, out, hdr, "")
+	return err
+}
+
+// doJSONConditional is doJSONHeader with an optional If-None-Match precondition.
+// notModified reports a 304: the caller's cached representation is still current,
+// so out is left untouched and the response cost is a few hundred bytes instead
+// of the full body.
+func (c *Client) doJSONConditional(ctx context.Context, method, path string, out any, hdr http.Header, etag string) (notModified bool, err error) {
 	var lastErr error
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 		req, err := c.newRequest(ctx, method, path)
 		if err != nil {
-			return &Error{Kind: KindBadResponse, Message: err.Error()}
+			return false, &Error{Kind: KindBadResponse, Message: err.Error()}
+		}
+		if etag != "" && method == http.MethodGet {
+			req.Header.Set("If-None-Match", etag)
 		}
 		resp, err := c.httpClient().Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return false, ctx.Err()
 			}
 			lastErr = &Error{Kind: KindNetwork, Message: c.scrub(err.Error()), Hint: "check connectivity and retry"}
 			if attempt >= c.maxRetries() {
-				return lastErr
+				return false, lastErr
 			}
 			c.logf("retrying %s after network error (attempt %d)", path, attempt+1)
 			if err := c.sleep(ctx, c.backoff(attempt)); err != nil {
-				return err
+				return false, err
 			}
 			continue
+		}
+		copyHeader(hdr, resp.Header)
+		if resp.StatusCode == http.StatusNotModified {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<10))
+			resp.Body.Close()
+			return true, nil
 		}
 		// Success: decode straight from the body rather than buffering the whole
 		// page first. The byte limit still bounds what is accepted.
@@ -271,29 +289,24 @@ func (c *Client) doJSONHeader(ctx context.Context, method, path string, out any,
 			if out == nil {
 				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<20))
 				resp.Body.Close()
-				return nil
+				return false, nil
 			}
 			decErr := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(out)
 			resp.Body.Close()
 			if decErr != nil {
-				return &Error{Kind: KindBadResponse, StatusCode: resp.StatusCode, Message: "invalid JSON: " + decErr.Error()}
+				return false, &Error{Kind: KindBadResponse, StatusCode: resp.StatusCode, Message: "invalid JSON: " + decErr.Error()}
 			}
-			if hdr != nil {
-				for k, v := range resp.Header {
-					hdr[k] = v
-				}
-			}
-			return nil
+			return false, nil
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 		resp.Body.Close()
 		if readErr != nil {
 			lastErr = &Error{Kind: KindNetwork, Message: c.scrub(readErr.Error())}
 			if attempt >= c.maxRetries() {
-				return lastErr
+				return false, lastErr
 			}
 			if err := c.sleep(ctx, c.backoff(attempt)); err != nil {
-				return err
+				return false, err
 			}
 			continue
 		}
@@ -309,11 +322,11 @@ func (c *Client) doJSONHeader(ctx context.Context, method, path string, out any,
 			if limited {
 				lastErr = &Error{Kind: KindRateLimit, StatusCode: resp.StatusCode, Message: messageFromBody(body, "rate limit exceeded"), RetryAfter: wait, Hint: "rate limited by GitHub"}
 				if attempt >= c.maxRetries() || wait > c.maxWait() {
-					return lastErr
+					return false, lastErr
 				}
 				c.logf("rate limited; waiting %s before retry (attempt %d)", wait.Round(time.Millisecond), attempt+1)
 				if err := c.sleep(ctx, wait); err != nil {
-					return err
+					return false, err
 				}
 				continue
 			}
@@ -321,15 +334,25 @@ func (c *Client) doJSONHeader(ctx context.Context, method, path string, out any,
 		if resp.StatusCode >= 500 {
 			lastErr = c.apiError(resp, body, path)
 			if attempt >= c.maxRetries() {
-				return lastErr
+				return false, lastErr
 			}
 			c.logf("retrying %s after HTTP %d (attempt %d)", path, resp.StatusCode, attempt+1)
 			if err := c.sleep(ctx, c.backoff(attempt)); err != nil {
-				return err
+				return false, err
 			}
 			continue
 		}
-		return c.apiError(resp, body, path)
+		return false, c.apiError(resp, body, path)
+	}
+}
+
+// copyHeader copies src into dst when dst is non-nil.
+func copyHeader(dst, src http.Header) {
+	if dst == nil {
+		return
+	}
+	for k, v := range src {
+		dst[k] = v
 	}
 }
 
@@ -602,21 +625,35 @@ func linkRelNext(hdr http.Header) (next, present bool) {
 
 // GetRun returns run metadata. attempt=0 means the latest attempt.
 func (c *Client) GetRun(ctx context.Context, repo Repo, runID int64, attempt int) (Run, error) {
+	r, _, _, err := c.GetRunConditional(ctx, repo, runID, attempt, "")
+	return r, err
+}
+
+// GetRunConditional returns run metadata, sending etag as an If-None-Match
+// precondition. notModified reports that the cached ETag still describes the run,
+// in which case the returned Run is zero and the caller's copy stays valid. The
+// returned etag is the one to store for the next conditional request.
+func (c *Client) GetRunConditional(ctx context.Context, repo Repo, runID int64, attempt int, etag string) (Run, string, bool, error) {
 	if err := repo.Validate(); err != nil {
-		return Run{}, err
+		return Run{}, "", false, err
 	}
 	path := fmt.Sprintf("%s/actions/runs/%d", c.repoPath(repo), runID)
 	if attempt > 0 {
 		path += fmt.Sprintf("/attempts/%d", attempt)
 	}
 	var r Run
-	if err := c.doJSON(ctx, http.MethodGet, path, &r); err != nil {
-		return Run{}, err
+	hdr := make(http.Header)
+	notModified, err := c.doJSONConditional(ctx, http.MethodGet, path, &r, hdr, etag)
+	if err != nil {
+		return Run{}, "", false, err
+	}
+	if notModified {
+		return Run{}, etag, true, nil
 	}
 	if r.Attempt == 0 {
 		r.Attempt = 1
 	}
-	return r, nil
+	return r, strings.TrimSpace(hdr.Get("ETag")), false, nil
 }
 
 // ListJobs returns every job of the given run attempt.

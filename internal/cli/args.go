@@ -30,6 +30,9 @@ type Options struct {
 
 	Grep         string
 	GrepRe       *regexp.Regexp
+	// GrepLiteral is set when --grep has no metacharacters, so scanning can use
+	// a byte search instead of the regexp engine.
+	GrepLiteral  []byte
 	ContextLines int
 	Limit        int
 
@@ -186,6 +189,10 @@ func ParseArgs(args []string) (Options, error) {
 				opt.mark("out")
 			case strings.HasPrefix(a, "-o="):
 				opt.Out = strings.TrimPrefix(a, "-o=")
+				opt.mark("out")
+			case strings.HasPrefix(a, "-o") && len(a) > 2:
+				// Attached form, symmetric with --out=PATH: -olog.txt.
+				opt.Out = a[2:]
 				opt.mark("out")
 			default:
 				return opt, fmt.Errorf("unknown flag %s", a)
@@ -465,6 +472,11 @@ func (o *Options) normalize() error {
 			return fmt.Errorf("invalid --grep pattern: %w", err)
 		}
 		o.GrepRe = re
+		// QuoteMeta is identity exactly when the pattern has no metacharacters,
+		// so the byte search is a provable substitute for the regexp.
+		if regexp.QuoteMeta(o.Grep) == o.Grep {
+			o.GrepLiteral = []byte(o.Grep)
+		}
 	}
 	if o.Command == "export" && o.Out == "" {
 		o.Out = "ci-report"
@@ -511,9 +523,12 @@ Inspection:
   --limit <n>            Cap printed lines, 0 meaning no cap (truncation is reported)
 
 Output:
-  --format text|json|llm Output format for show, jobs and export summaries
+  --format text|json|llm Output format for show, jobs and export summaries:
+                         text is a human summary, json is a machine document on
+                         stdout, llm is the full report on stdout with the file
+                         summary on stderr
   --no-color, --plain    Disable color
-  --stdout               Print logs to stdout (the default for logs)
+  --stdout               Request stdout explicitly; logs already writes there
   --no-logs              Fetch metadata only (show, jobs)
   --check                Exit non-zero when the CI conclusion is unsuccessful
   --verbose              Log retrieval and cache decisions to stderr

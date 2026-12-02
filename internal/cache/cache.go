@@ -178,7 +178,10 @@ func writeJSON(path string, v any) error {
 // RunEntry is cached run metadata.
 type RunEntry struct {
 	CachedAt time.Time  `json:"cached_at"`
-	Run      github.Run `json:"run"`
+	// ETag is the response validator for a conditional re-fetch; empty when the
+	// server offered none.
+	ETag string     `json:"etag,omitempty"`
+	Run  github.Run `json:"run"`
 }
 
 // ErrRunNotComplete is returned when metadata for a run that has not finished is
@@ -198,21 +201,33 @@ func checkCacheable(run github.Run) error {
 
 // SaveRun caches run metadata for a repository.
 func (s *Store) SaveRun(repo github.Repo, run github.Run) error {
+	return s.SaveRunWithETag(repo, run, "")
+}
+
+// SaveRunWithETag caches run metadata together with the response validator, so a
+// later fetch can be a conditional request that costs a 304 instead of the body.
+func (s *Store) SaveRunWithETag(repo github.Repo, run github.Run, etag string) error {
 	if err := checkCacheable(run); err != nil {
 		return err
 	}
 	return writeJSON(s.runFile(repo, run.ID, run.Attempt, "run.json"),
-		RunEntry{CachedAt: time.Now().UTC(), Run: run})
+		RunEntry{CachedAt: time.Now().UTC(), ETag: etag, Run: run})
 }
 
 // LoadRun reads cached run metadata.
 func (s *Store) LoadRun(repo github.Repo, runID int64, attempt int) (github.Run, bool, error) {
+	run, _, ok, err := s.LoadRunWithETag(repo, runID, attempt)
+	return run, ok, err
+}
+
+// LoadRunWithETag reads cached run metadata and the ETag it was stored with.
+func (s *Store) LoadRunWithETag(repo github.Repo, runID int64, attempt int) (github.Run, string, bool, error) {
 	var entry RunEntry
 	ok, err := readJSON(s.runFile(repo, runID, attempt, "run.json"), &entry)
 	if err != nil || !ok {
-		return github.Run{}, false, err
+		return github.Run{}, "", false, err
 	}
-	return entry.Run, true, nil
+	return entry.Run, entry.ETag, true, nil
 }
 
 // JobsEntry is cached job metadata.
@@ -237,12 +252,19 @@ func (s *Store) SaveJobs(repo github.Repo, run github.Run, jobs []github.Job) er
 
 // LoadJobs reads cached job metadata.
 func (s *Store) LoadJobs(repo github.Repo, runID int64, attempt int) ([]github.Job, bool, error) {
+	jobs, _, ok, err := s.LoadJobsWithTime(repo, runID, attempt)
+	return jobs, ok, err
+}
+
+// LoadJobsWithTime reads cached job metadata and reports when it was cached, so
+// a caller can tell the user how stale a cache hit is.
+func (s *Store) LoadJobsWithTime(repo github.Repo, runID int64, attempt int) ([]github.Job, time.Time, bool, error) {
 	var entry JobsEntry
 	ok, err := readJSON(s.runFile(repo, runID, attempt, "jobs.json"), &entry)
 	if err != nil || !ok {
-		return nil, false, err
+		return nil, time.Time{}, false, err
 	}
-	return entry.Jobs, true, nil
+	return entry.Jobs, entry.CachedAt, true, nil
 }
 
 // LogRecord describes a cached log without reading it.
@@ -262,7 +284,12 @@ func (s *Store) LogDir(repo github.Repo, runID int64, attempt int) string {
 	return filepath.Join(s.RunDir(repo, runID, attempt), "jobs")
 }
 
-// SaveLog stores a retrieved log and its record.
+// SaveLog stores a retrieved log and its record from an in-memory buffer.
+//
+// It exists for tests and small fixtures. Production retrieval must not use it:
+// it needs the whole body in memory (up to MaxLogBytes), so retrieval streams
+// the download straight to disk and then calls SaveLogRecord, which keeps peak
+// memory constant regardless of log size.
 func (s *Store) SaveLog(repo github.Repo, runID int64, attempt int, rec LogRecord, data []byte) error {
 	if rec.JobID == 0 {
 		return errors.New("cannot cache log for job without ID")
@@ -371,6 +398,48 @@ type runMeta struct {
 // left behind by a crash between the body write and its record. Eviction renames
 // the run directory away before deleting it, so a concurrent reader's ENOENT
 // surfaces as the ordinary cache-miss path instead of a half-deleted entry.
+// indexName is the prune accelerator inside the version directory. It is a
+// snapshot, not a source of truth: the filesystem remains authoritative and any
+// disagreement simply falls back to a walk.
+const indexName = "index.json"
+
+// RunIndexEntry is one run directory as recorded by the cache index.
+type RunIndexEntry struct {
+	Path  string    `json:"path"`
+	Size  int64     `json:"size"`
+	Files int       `json:"files"`
+	At    time.Time `json:"at"`
+}
+
+// cacheIndex is written after every prune. Sizes may be stale when a log was
+// added later; that can only make eviction too conservative, never too
+// aggressive, because a stale size is never larger than the real one.
+type cacheIndex struct {
+	Version string          `json:"version"`
+	BuiltAt time.Time       `json:"built_at"`
+	Runs    []RunIndexEntry `json:"runs"`
+}
+
+func (s *Store) indexPath() string { return filepath.Join(s.Root, Version, indexName) }
+
+func (s *Store) loadIndex() (cacheIndex, bool) {
+	var idx cacheIndex
+	ok, err := readJSON(s.indexPath(), &idx)
+	if err != nil || !ok || idx.Version != Version {
+		return cacheIndex{}, false
+	}
+	return idx, true
+}
+
+func (s *Store) saveIndex(runs []runMeta) {
+	idx := cacheIndex{Version: Version, BuiltAt: time.Now().UTC(), Runs: make([]RunIndexEntry, 0, len(runs))}
+	for _, r := range runs {
+		idx.Runs = append(idx.Runs, RunIndexEntry{Path: r.path, Size: r.size, Files: r.files, At: r.at})
+	}
+	// The index is only an accelerator: on failure the walk stays in charge.
+	_ = writeJSON(s.indexPath(), idx)
+}
+
 func (s *Store) Prune(opt PruneOptions) (PruneResult, error) {
 	var res PruneResult
 	runsDir := filepath.Join(s.Root, Version)
@@ -382,6 +451,89 @@ func (s *Store) Prune(opt PruneOptions) (PruneResult, error) {
 		return res, err
 	}
 
+	runs, scan, err := s.scanRuns(runsDir, owners)
+	if err != nil {
+		return res, err
+	}
+	res.Orphans += scan.orphans
+	res.OrphanBytes += scan.orphanBytes
+	res.Skipped += scan.skipped
+
+	// Oldest first: age eviction is exact, size eviction takes from the tail.
+	sort.Slice(runs, func(i, j int) bool { return runs[i].at.Before(runs[j].at) })
+	var total int64
+	for _, r := range runs {
+		total += r.size
+	}
+	now := time.Now()
+	kept := make([]runMeta, 0, len(runs))
+	for _, r := range runs {
+		tooOld := opt.MaxAge > 0 && !r.at.IsZero() && now.Sub(r.at) > opt.MaxAge
+		tooBig := opt.MaxBytes > 0 && total > opt.MaxBytes
+		if !tooOld && !tooBig {
+			kept = append(kept, r)
+			continue
+		}
+		if err := s.removeRunDir(r.path); err != nil {
+			res.Skipped++
+			kept = append(kept, r)
+			continue
+		}
+		res.Runs++
+		res.Files += r.files
+		res.Bytes += r.size
+		total -= r.size
+	}
+	s.saveIndex(kept)
+	return res, nil
+}
+
+// pruneScan accumulates what the collection step found.
+type pruneScan struct {
+	orphans     int
+	orphanBytes int64
+	skipped     int
+}
+
+// scanRuns collects the run directories to consider. The index is used only when
+// it accounts for every run directory on disk: a count mismatch means a run was
+// added since the snapshot, so the picture is rebuilt by walking instead. Stale
+// sizes in a matching index can only under-evict, never over-evict.
+func (s *Store) scanRuns(runsDir string, owners []os.DirEntry) ([]runMeta, pruneScan, error) {
+	var scan pruneScan
+	if idx, ok := s.loadIndex(); ok {
+		if onDisk := countRunDirs(runsDir, owners); onDisk == len(idx.Runs) {
+			runs := make([]runMeta, 0, len(idx.Runs))
+			for _, e := range idx.Runs {
+				if !fsutil.Exists(e.Path) {
+					continue
+				}
+				orphans, orphanBytes, err := sweepOrphanBodies(e.Path)
+				if err != nil {
+					scan.skipped++
+					continue
+				}
+				scan.orphans += orphans
+				scan.orphanBytes += orphanBytes
+				meta := runMeta{path: e.Path, size: e.Size - orphanBytes, files: e.Files - orphans, at: e.At}
+				if meta.size < 0 {
+					meta.size = 0
+				}
+				if meta.files < 0 {
+					meta.files = 0
+				}
+				runs = append(runs, meta)
+			}
+			return runs, scan, nil
+		}
+	}
+	runs, err := s.walkRuns(runsDir, owners, &scan)
+	return runs, scan, err
+}
+
+// walkRuns scans every run directory on disk. It is the authoritative path and
+// the one that rebuilds the index after a mismatch.
+func (s *Store) walkRuns(runsDir string, owners []os.DirEntry, scan *pruneScan) ([]runMeta, error) {
 	var runs []runMeta
 	for _, owner := range owners {
 		if !owner.IsDir() {
@@ -390,7 +542,7 @@ func (s *Store) Prune(opt PruneOptions) (PruneResult, error) {
 		ownerDir := filepath.Join(runsDir, owner.Name())
 		repos, err := os.ReadDir(ownerDir)
 		if err != nil {
-			res.Skipped++
+			scan.skipped++
 			continue
 		}
 		for _, repo := range repos {
@@ -400,7 +552,7 @@ func (s *Store) Prune(opt PruneOptions) (PruneResult, error) {
 			repoDir := filepath.Join(ownerDir, repo.Name())
 			entries, err := os.ReadDir(repoDir)
 			if err != nil {
-				res.Skipped++
+				scan.skipped++
 				continue
 			}
 			for _, entry := range entries {
@@ -410,14 +562,14 @@ func (s *Store) Prune(opt PruneOptions) (PruneResult, error) {
 				dir := filepath.Join(repoDir, entry.Name())
 				orphans, orphanBytes, err := sweepOrphanBodies(dir)
 				if err != nil {
-					res.Skipped++
+					scan.skipped++
 					continue
 				}
-				res.Orphans += orphans
-				res.OrphanBytes += orphanBytes
+				scan.orphans += orphans
+				scan.orphanBytes += orphanBytes
 				meta, err := scanRun(dir)
 				if err != nil {
-					res.Skipped++
+					scan.skipped++
 					continue
 				}
 				meta.size -= orphanBytes
@@ -432,30 +584,38 @@ func (s *Store) Prune(opt PruneOptions) (PruneResult, error) {
 			}
 		}
 	}
+	return runs, nil
+}
 
-	// Oldest first: age eviction is exact, size eviction takes from the tail.
-	sort.Slice(runs, func(i, j int) bool { return runs[i].at.Before(runs[j].at) })
-	var total int64
-	for _, r := range runs {
-		total += r.size
-	}
-	now := time.Now()
-	for _, r := range runs {
-		tooOld := opt.MaxAge > 0 && !r.at.IsZero() && now.Sub(r.at) > opt.MaxAge
-		tooBig := opt.MaxBytes > 0 && total > opt.MaxBytes
-		if !tooOld && !tooBig {
+// countRunDirs counts run directories cheaply (directory entries only, no file
+// walk), which is what validates an index snapshot.
+func countRunDirs(runsDir string, owners []os.DirEntry) int {
+	n := 0
+	for _, owner := range owners {
+		if !owner.IsDir() {
 			continue
 		}
-		if err := s.removeRunDir(r.path); err != nil {
-			res.Skipped++
+		ownerDir := filepath.Join(runsDir, owner.Name())
+		repos, err := os.ReadDir(ownerDir)
+		if err != nil {
 			continue
 		}
-		res.Runs++
-		res.Files += r.files
-		res.Bytes += r.size
-		total -= r.size
+		for _, repo := range repos {
+			if !repo.IsDir() {
+				continue
+			}
+			entries, err := os.ReadDir(filepath.Join(ownerDir, repo.Name()))
+			if err != nil {
+				continue
+			}
+			for _, entry := range entries {
+				if entry.IsDir() {
+					n++
+				}
+			}
+		}
 	}
-	return res, nil
+	return n
 }
 
 // sweepOrphanBodies removes log bodies with no record beside them. A record

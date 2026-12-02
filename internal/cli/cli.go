@@ -54,6 +54,9 @@ type App struct {
 
 	verbose      bool
 	forceRefresh bool
+	// jobsCachedAt is when the job metadata serving this run was cached. Zero
+	// means it came from the network.
+	jobsCachedAt time.Time
 }
 
 // New returns an App writing to stdout and stderr.
@@ -114,6 +117,13 @@ func (a *App) RunContext(ctx context.Context, args []string) int {
 
 	creds := github.ResolveCredentials(ctx, opt.Token, a.tokenRunner())
 	a.debugf("authentication source: %s", creds.Source)
+	if creds.Token == "" {
+		// Without a token the API allows 60 requests an hour, which usually
+		// surfaces as a rate-limit (network) failure. Naming the real cause here
+		// saves the user from chasing connectivity.
+		a.errorf("rnv: no GitHub token found (set GH_TOKEN or GITHUB_TOKEN); " +
+			"requests are unauthenticated and limited to 60 per hour")
+	}
 
 	client := a.newClient(opt, creds)
 	dir, err := a.Getwd()
@@ -132,6 +142,7 @@ func (a *App) RunContext(ctx context.Context, args []string) int {
 		Failed:       opt.Failed,
 		RunID:        opt.RunID,
 		Attempt:      opt.Attempt,
+		Cache:        store,
 	}, a.gitRunner())
 	if err != nil {
 		return a.fail(err)
@@ -242,8 +253,9 @@ func execGit(ctx context.Context, dir string, args ...string) (string, error) {
 func (a *App) loadJobs(ctx context.Context, c *github.Client, store *cache.Store, resolved discovery.Resolved) ([]github.Job, error) {
 	run := resolved.Selection.Run
 	if !a.refreshMostRecent() && run.Complete() {
-		if jobs, ok, err := store.LoadJobs(resolved.Repo, run.ID, run.Attempt); err == nil && ok {
+		if jobs, cachedAt, ok, err := store.LoadJobsWithTime(resolved.Repo, run.ID, run.Attempt); err == nil && ok {
 			a.debugf("using cached job metadata for run %d", run.ID)
+			a.jobsCachedAt = cachedAt
 			return jobs, nil
 		} else if err != nil {
 			// The store reports corruption deliberately; refetching is the right
@@ -276,6 +288,26 @@ func (a *App) retrieve(ctx context.Context, opt Options, c *github.Client, store
 	})
 }
 
+// retrieveWithFindings retrieves logs and scans each one for findings as soon as
+// it is committed, so the scan overlaps the remaining downloads instead of
+// costing a second full pass over the logs afterwards.
+func (a *App) retrieveWithFindings(ctx context.Context, opt Options, c *github.Client, store *cache.Store, resolved discovery.Resolved, jobs []github.Job) (*retrieval.Result, map[int64][]inspection.Finding, error) {
+	scan := newFindingsScan(opt)
+	res, err := retrieval.Fetch(ctx, c, store, resolved.Repo, resolved.Selection.Run, jobs, retrieval.Options{
+		Concurrency: opt.Concurrency,
+		Refresh:     opt.Refresh,
+		MaxLogBytes: opt.MaxLogBytes,
+		Logf:        func(format string, args ...any) { a.debugf(format, args...) },
+		OnResult:    scan.add,
+	})
+	// Wait even on failure, or the scheduler goroutines outlive the call.
+	findings := scan.wait()
+	if err != nil {
+		return nil, nil, err
+	}
+	return res, findings, nil
+}
+
 // buildReport assembles a report from retrieval results.
 func (a *App) buildReport(resolved discovery.Resolved, jobs []github.Job, results []retrieval.JobResult, findings map[int64][]inspection.Finding) *report.Report {
 	in := report.Input{
@@ -296,7 +328,7 @@ func (a *App) fail(err error) int {
 	if errors.Is(err, discovery.ErrNoMatchingRun) {
 		a.errorf("hint: the commit may not be pushed or CI did not run for it; try --branch, --workflow, --event, or pass a run ID")
 	}
-	if ctxErr := errors.Is(err, context.Canceled); ctxErr {
+	if errors.Is(err, context.Canceled) {
 		a.errorf("hint: operation cancelled")
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -404,16 +436,26 @@ func (a *App) debugf(format string, args ...any) {
 	}
 }
 
+// defaultIsTerminal reports whether w is a terminal. A character device is not
+// necessarily one: /dev/null (NUL on Windows) is a character device too, and
+// coloring a discarded stream is pure noise. Comparing identity rather than the
+// name keeps this correct through symlinks and relative paths.
+//
+// This is a character-device heuristic, not a full isatty: a pty and a real
+// console both report as character devices, which is what callers need.
 func defaultIsTerminal(w io.Writer) bool {
 	f, ok := w.(*os.File)
 	if !ok {
 		return false
 	}
 	info, err := f.Stat()
-	if err != nil {
+	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
 		return false
 	}
-	return info.Mode()&os.ModeCharDevice != 0
+	if devNull, err := os.Stat(os.DevNull); err == nil && os.SameFile(info, devNull) {
+		return false
+	}
+	return true
 }
 
 // useColor reports whether ANSI color should be emitted.

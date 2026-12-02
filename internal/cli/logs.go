@@ -9,9 +9,11 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/0xA672/rnv/internal/cache"
 	"github.com/0xA672/rnv/internal/discovery"
+	"github.com/0xA672/rnv/internal/fsutil"
 	"github.com/0xA672/rnv/internal/github"
 	"github.com/0xA672/rnv/internal/inspection"
 	"github.com/0xA672/rnv/internal/report"
@@ -40,6 +42,16 @@ func (a *App) cmdLogs(ctx context.Context, opt Options, client *github.Client, s
 }
 
 func (a *App) printJobLogs(opt Options, results []retrieval.JobResult) {
+	if opt.GrepRe == nil {
+		a.printRawLogs(opt, results)
+		return
+	}
+	a.printMatchLogs(opt, results)
+}
+
+// printRawLogs streams whole logs serially: one job's output is unbounded, so it
+// is emitted as it is scanned rather than buffered.
+func (a *App) printRawLogs(opt Options, results []retrieval.JobResult) {
 	multiple := len(results) > 1
 	for _, res := range results {
 		if !res.State.Retrieved() {
@@ -49,14 +61,81 @@ func (a *App) printJobLogs(opt Options, results []retrieval.JobResult) {
 		if multiple {
 			fmt.Fprintf(a.Stdout, "===== job: %s (%s) =====\n", res.Job.Name, res.Job.Conclusion)
 		}
-		if opt.GrepRe != nil {
-			a.printMatches(opt, res)
-		} else {
-			a.printRawLog(opt, res)
+		a.printRawLog(opt, res)
+		if multiple {
+			fmt.Fprintln(a.Stdout)
+		}
+	}
+}
+
+// printMatchLogs renders matches per job. A --limit bounds each job's output, so
+// jobs can be scanned concurrently and emitted in job order; without a limit one
+// job's matches can be as large as its log, so it streams straight through.
+func (a *App) printMatchLogs(opt Options, results []retrieval.JobResult) {
+	multiple := len(results) > 1
+	if multiple && opt.Limit > 0 {
+		a.printMatchLogsParallel(opt, results)
+		return
+	}
+	for _, res := range results {
+		if !res.State.Retrieved() {
+			a.errorf("rnv: %s: log %s — %s", res.Job.Name, res.State, res.Reason)
+			continue
+		}
+		if multiple {
+			fmt.Fprintf(a.Stdout, "===== job: %s (%s) =====\n", res.Job.Name, res.Job.Conclusion)
+		}
+		for _, note := range a.writeMatches(opt, res, a.Stdout) {
+			a.errorf("%s", note)
 		}
 		if multiple {
 			fmt.Fprintln(a.Stdout)
 		}
+	}
+}
+
+// printMatchLogsParallel scans jobs concurrently and emits the results in job
+// order, so output stays byte-identical to a serial scan while wall-clock time
+// drops with the core count. Only used when --limit keeps each buffer bounded.
+func (a *App) printMatchLogsParallel(opt Options, results []retrieval.JobResult) {
+	type render struct {
+		body  string
+		notes []string
+	}
+	out := make([]render, len(results))
+	workers := opt.Concurrency
+	if workers <= 0 {
+		workers = 4
+	}
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for i, res := range results {
+		if !res.State.Retrieved() {
+			out[i].notes = []string{fmt.Sprintf("rnv: %s: log %s — %s", res.Job.Name, res.State, res.Reason)}
+			continue
+		}
+		wg.Add(1)
+		go func(i int, res retrieval.JobResult) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			var b strings.Builder
+			out[i].notes = a.writeMatches(opt, res, &b)
+			out[i].body = b.String()
+		}(i, res)
+	}
+	wg.Wait()
+
+	for i, res := range results {
+		for _, note := range out[i].notes {
+			a.errorf("%s", note)
+		}
+		if !res.State.Retrieved() {
+			continue
+		}
+		fmt.Fprintf(a.Stdout, "===== job: %s (%s) =====\n", res.Job.Name, res.Job.Conclusion)
+		fmt.Fprint(a.Stdout, out[i].body)
+		fmt.Fprintln(a.Stdout)
 	}
 }
 
@@ -91,12 +170,12 @@ func (a *App) printRawLog(opt Options, res retrieval.JobResult) {
 		return
 	}
 
-	tail := &lastByteWriter{w: a.Stdout}
-	if _, err := io.Copy(tail, f); err != nil {
+	tail := &fsutil.LastByteWriter{W: a.Stdout}
+	if _, err := io.CopyBuffer(tail, f, make([]byte, fsutil.CopyBufferSize)); err != nil {
 		a.errorf("rnv: cannot read log for %s: %v", res.Job.Name, err)
 		return
 	}
-	if tail.n > 0 && tail.last != '\n' {
+	if tail.N > 0 && tail.Last != '\n' {
 		fmt.Fprintln(a.Stdout)
 	}
 }
@@ -150,45 +229,37 @@ func (a *App) printFirstLines(f *os.File, res retrieval.JobResult, limit int) {
 	}
 }
 
-// lastByteWriter records the final byte written so a log can be terminated with
-// a newline without holding it in memory.
-type lastByteWriter struct {
-	w    io.Writer
-	n    int64
-	last byte
-}
-
-func (l *lastByteWriter) Write(p []byte) (int, error) {
-	n, err := l.w.Write(p)
-	if n > 0 {
-		l.last = p[n-1]
-		l.n += int64(n)
-	}
-	return n, err
-}
-
-func (a *App) printMatches(opt Options, res retrieval.JobResult) {
-	f, ok := a.openLog(res)
-	if !ok {
-		return
+// writeMatches renders one job's matching lines to w and returns the stderr
+// notes to report, in the order they were discovered. Rendering to an arbitrary
+// writer is what lets the parallel path buffer a job and emit it in order while
+// the serial path streams straight to stdout.
+func (a *App) writeMatches(opt Options, res retrieval.JobResult, w io.Writer) []string {
+	var notes []string
+	f, err := os.Open(res.Path)
+	if err != nil {
+		return []string{fmt.Sprintf("rnv: cannot read log for %s: %v", res.Job.Name, err)}
 	}
 	defer f.Close()
 
 	fr, err := inspection.StreamFilter(f, inspection.FilterOptions{
 		Pattern: opt.GrepRe,
+		Literal: opt.GrepLiteral,
 		Context: opt.ContextLines,
 		// No match past the line limit can be printed: each costs at least one
 		// rendered line, and context only pushes output further past it.
 		MaxMatches: opt.Limit,
 	}, inspection.DefaultMaxLineBytes)
 	if err != nil {
-		a.errorf("rnv: cannot read log for %s: %v", res.Job.Name, err)
-		return
+		return []string{fmt.Sprintf("rnv: cannot read log for %s: %v", res.Job.Name, err)}
 	}
-	a.reportLongLines(res, fr.TruncatedLines)
+	if fr.TruncatedLines > 0 {
+		notes = append(notes, fmt.Sprintf(
+			"rnv: %s: %d line(s) longer than %d bytes were matched on a prefix only",
+			res.Job.Name, fr.TruncatedLines, inspection.DefaultMaxLineBytes))
+	}
 	if fr.MatchCount == 0 {
-		a.errorf("rnv: no matches for %q in %s", opt.Grep, res.Job.Name)
-		return
+		notes = append(notes, fmt.Sprintf("rnv: no matches for %q in %s", opt.Grep, res.Job.Name))
+		return notes
 	}
 	printed := 0
 	truncated := false
@@ -198,7 +269,7 @@ func (a *App) printMatches(opt Options, res retrieval.JobResult) {
 			break
 		}
 		if i > 0 {
-			fmt.Fprintln(a.Stdout)
+			fmt.Fprintln(w)
 		}
 		before, after := len(m.Before), len(m.After)
 		if opt.Limit > 0 {
@@ -213,22 +284,24 @@ func (a *App) printMatches(opt Options, res retrieval.JobResult) {
 			}
 		}
 		for _, c := range m.Before[len(m.Before)-before:] {
-			fmt.Fprintf(a.Stdout, "%s:%d- %s\n", res.Job.Name, c.Number, c.Text)
+			fmt.Fprintf(w, "%s:%d- %s\n", res.Job.Name, c.Number, c.Text)
 			printed++
 		}
-		fmt.Fprintf(a.Stdout, "%s:%d: %s\n", res.Job.Name, m.Line, m.Text)
+		fmt.Fprintf(w, "%s:%d: %s\n", res.Job.Name, m.Line, m.Text)
 		printed++
 		for _, c := range m.After[:after] {
-			fmt.Fprintf(a.Stdout, "%s:%d- %s\n", res.Job.Name, c.Number, c.Text)
+			fmt.Fprintf(w, "%s:%d- %s\n", res.Job.Name, c.Number, c.Text)
 			printed++
 		}
 	}
 	// CapApplied means matches were dropped from the result set above; the loop
 	// otherwise only notices truncation when one more match was available.
 	if truncated || fr.CapApplied {
-		a.errorf("rnv: truncated %s: stopped after %d lines (%d matches); full log: %s",
-			res.Job.Name, printed, fr.MatchCount, res.Path)
+		notes = append(notes, fmt.Sprintf(
+			"rnv: truncated %s: stopped after %d lines (%d matches); full log: %s",
+			res.Job.Name, printed, fr.MatchCount, res.Path))
 	}
+	return notes
 }
 
 // cmdExport writes a report directory (or a single raw log file).
@@ -241,11 +314,11 @@ func (a *App) cmdExport(ctx context.Context, opt Options, client *github.Client,
 		a.errorf("rnv: no jobs selected for export")
 		return ExitUnavailable
 	}
-	res, err := a.retrieve(ctx, opt, client, store, resolved, selected)
+	res, findings, err := a.retrieveWithFindings(ctx, opt, client, store, resolved, selected)
 	if err != nil {
 		return a.fail(err)
 	}
-	rep := a.buildReport(resolved, selected, res.Jobs, a.extractFindings(opt, res.Jobs))
+	rep := a.buildReport(resolved, selected, res.Jobs, findings)
 
 	target := opt.Out
 	if target == "" {
@@ -281,6 +354,14 @@ func (a *App) cmdExport(ctx context.Context, opt Options, client *github.Client,
 	return a.checkConclusion(resolved, opt)
 }
 
+// printExportSummary reports what an export wrote. The contract is fixed per
+// format so a caller always knows which stream carries the report:
+//
+//	text: human summary on stdout
+//	json: the summary document on stdout
+//	llm:  the full report on stdout, with the one-line file summary on stderr
+//
+// `logs` has no such summary: it streams log content on stdout.
 func (a *App) printExportSummary(rep *report.Report, sum report.ExportSummary, opt Options) {
 	switch opt.Format {
 	case "json":

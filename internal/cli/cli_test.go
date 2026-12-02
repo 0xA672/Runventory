@@ -351,6 +351,31 @@ func TestExportLogTargetRequiresOneJob(t *testing.T) {
 	}
 }
 
+// Scanning jobs concurrently must not reorder or alter the output: emission is
+// ordered after collection.
+func TestParallelGrepOutputMatchesSerial(t *testing.T) {
+	e := newTestEnv(t)
+	e.gh.logs[1] = "error one\nok\n"
+	e.gh.logs[3] = "ok\nerror two\n"
+
+	code, serial, errOut := e.run("logs", "--grep", "error", "--limit", "5", "--concurrency", "1")
+	if code != ExitOK {
+		t.Fatalf("serial exit = %d, stderr = %s", code, errOut)
+	}
+	code, parallel, errOut := e.run("logs", "--grep", "error", "--limit", "5", "--concurrency", "3")
+	if code != ExitOK {
+		t.Fatalf("parallel exit = %d, stderr = %s", code, errOut)
+	}
+	if serial != parallel {
+		t.Fatalf("parallel output differs from serial:\n--- serial ---\n%s\n--- parallel ---\n%s", serial, parallel)
+	}
+	for _, want := range []string{"error one", "error two", "===== job:"} {
+		if !strings.Contains(serial, want) {
+			t.Fatalf("missing %q in:\n%s", want, serial)
+		}
+	}
+}
+
 func TestIncompleteRetrievalExitCode(t *testing.T) {
 	e := newTestEnv(t)
 	e.gh.missingLogs[2] = true
@@ -423,13 +448,42 @@ func TestUsageErrors(t *testing.T) {
 	}
 }
 
+// Without a token the API allows 60 requests an hour, which otherwise surfaces
+// as a rate-limit (network) failure; the real cause must be stated.
+func TestUnauthenticatedRunWarns(t *testing.T) {
+	e := newTestEnv(t)
+	code, _, errOut := e.run()
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	if !strings.Contains(errOut, "no GitHub token") {
+		t.Fatalf("missing unauthenticated warning: %s", errOut)
+	}
+}
+
+// A cache hit must say how old the metadata is, so --refresh is an informed
+// choice rather than a guess.
+func TestCachedMetadataAgeIsReported(t *testing.T) {
+	e := newTestEnv(t)
+	if code, _, errOut := e.run(); code != ExitOK {
+		t.Fatalf("first run: %d %s", code, errOut)
+	}
+	code, _, errOut := e.run()
+	if code != ExitOK {
+		t.Fatalf("second run: %d %s", code, errOut)
+	}
+	if !strings.Contains(errOut, "job metadata cached") || !strings.Contains(errOut, "--refresh") {
+		t.Fatalf("missing cache-age notice: %s", errOut)
+	}
+}
+
 func TestJobsCommand(t *testing.T) {
 	e := newTestEnv(t)
 	code, out, errOut := e.run("jobs")
 	if code != ExitOK {
 		t.Fatalf("exit = %d, stderr = %s", code, errOut)
 	}
-	for _, want := range []string{"Run #101", "test-linux", "test-windows", "failed steps: Run tests", "1 passed, 1 failed, 1 skipped"} {
+	for _, want := range []string{"Run #101", "test-linux", "test-windows", "failed steps: Run tests", "1 passed, 1 failed, 0 cancelled, 1 skipped, 0 other"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in:\n%s", want, out)
 		}
@@ -631,6 +685,37 @@ func TestLimitZeroMeansNoCap(t *testing.T) {
 	}
 	if strings.TrimSpace(out) == "" {
 		t.Fatal("--limit 0 printed nothing")
+	}
+}
+
+// A discarded stream is a character device on Unix and Windows alike, but it is
+// not a terminal: color must not be emitted into it.
+func TestDefaultIsTerminalExcludesDevNull(t *testing.T) {
+	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("open %s: %v", os.DevNull, err)
+	}
+	defer devNull.Close()
+	if defaultIsTerminal(devNull) {
+		t.Fatalf("%s was treated as a terminal", os.DevNull)
+	}
+	if defaultIsTerminal(io.Discard) {
+		t.Fatal("a non-file writer was treated as a terminal")
+	}
+}
+
+// -oPATH is the attached form of -o PATH, symmetric with --out=PATH.
+func TestAttachedShortOutFlag(t *testing.T) {
+	opt, err := ParseArgs([]string{"export", "-oout.log"})
+	if err != nil {
+		t.Fatalf("-oout.log rejected: %v", err)
+	}
+	if opt.Out != "out.log" {
+		t.Fatalf("out = %q, want %q", opt.Out, "out.log")
+	}
+	opt, err = ParseArgs([]string{"export", "--out=x.log"})
+	if err != nil || opt.Out != "x.log" {
+		t.Fatalf("--out=x.log: out=%q err=%v", opt.Out, err)
 	}
 }
 

@@ -9,6 +9,13 @@ import (
 	"github.com/0xA672/rnv/internal/github"
 )
 
+// RunCache is the part of the cache discovery uses to make an explicit run ID
+// re-fetch conditional. It is optional: without it every fetch is unconditional.
+type RunCache interface {
+	LoadRunWithETag(repo github.Repo, runID int64, attempt int) (github.Run, string, bool, error)
+	SaveRunWithETag(repo github.Repo, run github.Run, etag string) error
+}
+
 // Request describes what to resolve, from flags and the working directory.
 type Request struct {
 	Dir          string
@@ -21,6 +28,9 @@ type Request struct {
 	RunID        int64
 	Attempt      int
 	PageLimit    int
+	// Cache, when set, stores completed run metadata so an explicit run ID can be
+	// re-fetched with an ETag instead of downloading the metadata again.
+	Cache RunCache
 }
 
 // Resolved is the outcome of discovery.
@@ -75,7 +85,7 @@ func Resolve(ctx context.Context, c *github.Client, req Request, run GitRunner) 
 	}
 
 	if req.RunID != 0 {
-		r, err := c.GetRun(ctx, out.Repo, req.RunID, req.Attempt)
+		r, err := getRun(ctx, c, req.Cache, out.Repo, req.RunID, req.Attempt)
 		if err != nil {
 			return out, err
 		}
@@ -129,6 +139,39 @@ func Resolve(ctx context.Context, c *github.Client, req Request, run GitRunner) 
 	out.Selection = sel
 	out.Branch, out.Commit = sel.Run.HeadBranch, sel.Run.HeadSHA
 	return out, nil
+}
+
+// getRun fetches run metadata, using the cache as an ETag validator when both a
+// cache and an explicit attempt are available. A cached copy of a completed run
+// is final metadata, so it is a safe fallback if the conditional request fails.
+func getRun(ctx context.Context, c *github.Client, store RunCache, repo github.Repo, runID int64, attempt int) (github.Run, error) {
+	if store != nil && attempt > 0 {
+		if cached, etag, ok, err := store.LoadRunWithETag(repo, runID, attempt); err == nil && ok {
+			run, newTag, notModified, getErr := c.GetRunConditional(ctx, repo, runID, attempt, etag)
+			if getErr != nil {
+				if cached.Complete() {
+					return cached, nil
+				}
+				return github.Run{}, getErr
+			}
+			if notModified {
+				return cached, nil
+			}
+			if err := store.SaveRunWithETag(repo, run, newTag); err != nil {
+				// Caching is best effort; the metadata itself is valid.
+				_ = err
+			}
+			return run, nil
+		}
+	}
+	run, tag, _, err := c.GetRunConditional(ctx, repo, runID, attempt, "")
+	if err != nil {
+		return github.Run{}, err
+	}
+	if store != nil && run.Attempt > 0 {
+		_ = store.SaveRunWithETag(repo, run, tag)
+	}
+	return run, nil
 }
 
 // ParseRepoSpec parses an explicit owner/name selection.

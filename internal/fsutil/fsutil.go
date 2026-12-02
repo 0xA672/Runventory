@@ -65,6 +65,30 @@ func WriteStreamAtomic(path string, write func(io.Writer) (int64, error)) (writt
 	return written, nil
 }
 
+// CopyBufferSize is the buffer size for log-sized stream copies. It is large
+// enough that per-write overhead disappears on multi-megabyte logs and still
+// small enough to stay cache-friendly.
+const CopyBufferSize = 256 << 10
+
+// LastByteWriter records how many bytes passed through it and the final byte, so
+// a stream can be terminated with a newline without holding it in memory. It is
+// shared by log streaming, report export and archive extraction so the three
+// paths cannot drift apart.
+type LastByteWriter struct {
+	W    io.Writer
+	N    int64
+	Last byte
+}
+
+func (l *LastByteWriter) Write(p []byte) (int, error) {
+	n, err := l.W.Write(p)
+	if n > 0 {
+		l.Last = p[n-1]
+		l.N += int64(n)
+	}
+	return n, err
+}
+
 // SyncDir flushes a directory entry to stable storage where the platform
 // supports it. Errors are ignored by callers because the rename already
 // happened.

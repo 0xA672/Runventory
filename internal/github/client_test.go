@@ -724,3 +724,50 @@ func TestRedirectChainDoesNotRestoreToken(t *testing.T) {
 		t.Fatalf("API host received %q on the way back; the token must not be restored", got)
 	}
 }
+
+func TestGetRunConditionalETag(t *testing.T) {
+	var inms []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inms = append(inms, r.Header.Get("If-None-Match"))
+		if r.Header.Get("If-None-Match") == `"v1"` {
+			w.Header().Set("ETag", `"v1"`)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", `"v1"`)
+		io.WriteString(w, `{"id":42,"attempt":1,"status":"completed","conclusion":"success"}`)
+	}))
+	defer srv.Close()
+
+	c := testClient(t, srv.URL)
+	repo := Repo{Owner: "o", Name: "r"}
+
+	run, tag, notModified, err := c.GetRunConditional(context.Background(), repo, 42, 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if notModified || run.ID != 42 {
+		t.Fatalf("first fetch: run=%+v notModified=%v", run, notModified)
+	}
+	if tag != `"v1"` {
+		t.Fatalf("etag = %q, want the response validator", tag)
+	}
+
+	run, tag, notModified, err = c.GetRunConditional(context.Background(), repo, 42, 1, tag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !notModified {
+		t.Fatal("a matching ETag must report notModified")
+	}
+	if run.ID != 0 {
+		t.Fatalf("notModified returned a run body: %+v", run)
+	}
+	if tag != `"v1"` {
+		t.Fatalf("etag after 304 = %q, want it preserved", tag)
+	}
+	if len(inms) != 2 || inms[0] != "" || inms[1] != `"v1"` {
+		t.Fatalf("If-None-Match values = %q", inms)
+	}
+}

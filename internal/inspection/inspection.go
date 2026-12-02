@@ -38,10 +38,39 @@ func SplitLines(content []byte) []Line {
 // FilterOptions controls a text search.
 type FilterOptions struct {
 	Pattern *regexp.Regexp
+	// Literal, when set, is a metacharacter-free pattern that matches exactly
+	// what Pattern matches. Callers may set it alongside Pattern; a plain byte
+	// search is several times faster per line than the regexp engine.
+	Literal []byte
 	// Context is the number of lines kept before and after each match.
 	Context int
 	// MaxMatches caps how many matches are rendered. Zero means no cap.
 	MaxMatches int
+}
+
+// matchBytes reports whether a raw line matches the filter. With neither
+// Pattern nor Literal set every line matches.
+func (opt FilterOptions) matchBytes(line []byte) bool {
+	switch {
+	case opt.Literal != nil:
+		return bytes.Contains(line, opt.Literal)
+	case opt.Pattern != nil:
+		return opt.Pattern.Match(line)
+	default:
+		return true
+	}
+}
+
+// matchText is matchBytes for already-decoded lines.
+func (opt FilterOptions) matchText(text string) bool {
+	switch {
+	case opt.Literal != nil:
+		return bytes.Contains([]byte(text), opt.Literal)
+	case opt.Pattern != nil:
+		return opt.Pattern.MatchString(text)
+	default:
+		return true
+	}
 }
 
 // Match is one matching line together with surrounding context.
@@ -74,7 +103,7 @@ func Filter(lines []Line, opt FilterOptions) FilterResult {
 		ctx = 0
 	}
 	for i, ln := range lines {
-		if opt.Pattern != nil && !opt.Pattern.MatchString(ln.Text) {
+		if !opt.matchText(ln.Text) {
 			continue
 		}
 		res.MatchCount++
@@ -376,6 +405,13 @@ func (s *lineScanner) nextBytes() ([]byte, bool, error) {
 			body := chunk
 			if err == nil {
 				body = chunk[:len(chunk)-1]
+				// Zero-copy fast path: the whole line already sits inside the
+				// reader's buffer and nothing was accumulated yet, so hand it
+				// back in place. The caller contract is the same — the slice is
+				// only valid until the next call.
+				if len(s.buf) == 0 && len(body) <= s.max {
+					return body, false, nil
+				}
 			}
 			if room := s.max - len(s.buf); room > 0 {
 				if len(body) > room {
@@ -554,7 +590,7 @@ func StreamFilter(r io.Reader, opt FilterOptions, maxLine int) (FilterResult, er
 			open = open[:k]
 		}
 
-		if opt.Pattern == nil || opt.Pattern.Match(raw) {
+		if opt.matchBytes(raw) {
 			res.MatchCount++
 			if opt.MaxMatches > 0 && len(res.Matches) >= opt.MaxMatches {
 				res.CapApplied = true

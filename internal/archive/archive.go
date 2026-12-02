@@ -8,6 +8,8 @@ import (
 	"io"
 	"io/fs"
 	"strings"
+
+	"github.com/0xA672/rnv/internal/fsutil"
 )
 
 // Limits bounds archive processing so a hostile or corrupt archive cannot
@@ -261,19 +263,17 @@ func ExtractTo(dst io.Writer, path string, lim Limits) (Stats, error) {
 	defer zr.Close()
 	lim = lim.withDefaults()
 
-	var (
-		stats Stats
-		last  byte
-	)
+	var stats Stats
+	out := &fsutil.LastByteWriter{W: dst}
 	sink := &capWriter{
-		w:         &lastByteWriter{w: dst, last: &last},
+		w:         out,
 		totalLeft: lim.MaxTotalBytes,
 		// One separator per entry boundary; bounding it keeps the total
 		// written into dst within MaxTotalBytes + MaxEntries.
 		sepLeft: int64(lim.MaxEntries) + 1,
 	}
-	// One buffer for every entry: otherwise io.Copy allocates 32 KiB per entry.
-	buf := make([]byte, 32*1024)
+	// One buffer for every entry: otherwise io.Copy allocates a buffer per entry.
+	buf := make([]byte, fsutil.CopyBufferSize)
 
 	for _, f := range zr.File {
 		// A directory entry (or one whose trailing separator marks it as such)
@@ -290,7 +290,7 @@ func ExtractTo(dst io.Writer, path string, lim Limits) (Stats, error) {
 		}
 		// Join on content actually written: an empty leading entry contributes
 		// no boundary of its own, so it must not inject a newline either.
-		if stats.Bytes > 0 && last != '\n' {
+		if stats.Bytes > 0 && out.Last != '\n' {
 			if err := sink.writeSeparator(newline); err != nil {
 				return stats, capError(err, f.Name, lim)
 			}
@@ -312,16 +312,3 @@ func ExtractTo(dst io.Writer, path string, lim Limits) (Stats, error) {
 }
 
 var newline = []byte{'\n'}
-
-type lastByteWriter struct {
-	w    io.Writer
-	last *byte
-}
-
-func (l *lastByteWriter) Write(p []byte) (int, error) {
-	n, err := l.w.Write(p)
-	if n > 0 {
-		*l.last = p[n-1]
-	}
-	return n, err
-}

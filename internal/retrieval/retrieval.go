@@ -44,6 +44,11 @@ type Options struct {
 	MaxLogBytes int64
 	Limits      archive.Limits
 	Logf        func(format string, args ...any)
+	// OnResult, when set, is called as each job's result becomes available,
+	// while other downloads are still in flight. It is invoked from multiple
+	// goroutines, so it must be safe for concurrent use. The log file it names
+	// is already committed, so the callback may read it.
+	OnResult func(JobResult)
 }
 
 func (o Options) concurrency() int {
@@ -142,6 +147,9 @@ func Fetch(ctx context.Context, c *github.Client, store *cache.Store, repo githu
 			mu.Lock()
 			res.Jobs[i] = jr
 			mu.Unlock()
+			if opt.OnResult != nil {
+				opt.OnResult(jr)
+			}
 		}(i)
 	}
 	wg.Wait()

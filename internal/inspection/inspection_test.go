@@ -387,6 +387,50 @@ func TestLineScannerLimitIsInclusive(t *testing.T) {
 
 // Very long lines spanning many reader buffer fills must be consumed, reported
 // once, and not break line numbering.
+func TestLiteralMatchesLikePattern(t *testing.T) {
+	content := []byte("step 1\nsome error: boom\nstep 3\nerror again\n")
+	lines := SplitLines(content)
+	const pat = "error"
+
+	withRe := Filter(lines, FilterOptions{Pattern: regexp.MustCompile(pat)})
+	withLit := Filter(lines, FilterOptions{Pattern: regexp.MustCompile(pat), Literal: []byte(pat)})
+	if withLit.MatchCount != withRe.MatchCount {
+		t.Fatalf("literal matches = %d, regexp = %d", withLit.MatchCount, withRe.MatchCount)
+	}
+	for i := range withRe.Matches {
+		if withRe.Matches[i].Line != withLit.Matches[i].Line {
+			t.Fatalf("match %d line = %d, regexp = %d", i, withLit.Matches[i].Line, withRe.Matches[i].Line)
+		}
+	}
+
+	reRes, err := StreamFilter(bytes.NewReader(content), FilterOptions{Pattern: regexp.MustCompile(pat)}, DefaultMaxLineBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	litRes, err := StreamFilter(bytes.NewReader(content), FilterOptions{
+		Pattern: regexp.MustCompile(pat), Literal: []byte(pat),
+	}, DefaultMaxLineBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if litRes.MatchCount != reRes.MatchCount {
+		t.Fatalf("stream literal = %d, regexp = %d", litRes.MatchCount, reRes.MatchCount)
+	}
+	// A literal with no occurrence must match nothing.
+	if got := Filter(lines, FilterOptions{Literal: []byte("absent")}); got.MatchCount != 0 {
+		t.Fatalf("matchCount = %d, want 0", got.MatchCount)
+	}
+}
+
+// A literal search must not be confused by regex metacharacters in the log.
+func TestLiteralTreatsMetacharactersAsText(t *testing.T) {
+	lines := SplitLines([]byte("a.b\naXb\n"))
+	got := Filter(lines, FilterOptions{Pattern: regexp.MustCompile(`a\.b`), Literal: []byte("a.b")})
+	if got.MatchCount != 1 || got.Matches[0].Text != "a.b" {
+		t.Fatalf("matches = %#v", got.Matches)
+	}
+}
+
 func TestLineScannerMultiChunkLongLine(t *testing.T) {
 	long := strings.Repeat("y", 500*1024)
 	content := "first\n" + long + "\nthird\n"

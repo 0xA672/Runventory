@@ -144,12 +144,20 @@ func (a *App) RunContext(ctx context.Context, args []string) int {
 	}
 	if len(jobs) == 0 {
 		a.errorf("rnv: run %d has no jobs", resolved.Selection.Run.ID)
-		if opt.NoLogs {
-			// `jobs --no-logs` asked for metadata only, and there is none: the
-			// listing is complete and empty, not a failed retrieval.
+		if !opt.NoLogs {
+			return ExitUnavailable
+		}
+		// `--no-logs` asked for metadata only and there is none: the listing is
+		// complete and empty, not a failed retrieval. Fall through to the
+		// command so each format still emits a valid document (`"jobs": []`).
+		switch opt.Command {
+		case "show":
+			return a.cmdShow(ctx, opt, client, store, resolved, jobs)
+		case "jobs":
+			return a.cmdJobs(ctx, opt, client, store, resolved, jobs)
+		default:
 			return a.checkConclusion(resolved, opt)
 		}
-		return ExitUnavailable
 	}
 
 	switch opt.Command {
@@ -198,9 +206,11 @@ func (a *App) newClient(opt Options, creds github.Credentials) *github.Client {
 		// to the injector, so it is used as-is.
 		c.HTTP = a.HTTPClient
 	} else if opt.Timeout > 0 {
-		// --timeout bounds the whole operation through the context; this bounds
-		// a single request, and must be able to raise the default as well as
-		// lower it.
+		// --timeout sets the overall context deadline in RunContext, which
+		// always fires at or before this per-request bound. Raising the
+		// transport timeout still matters: the client default would otherwise
+		// abort a single slow log download before the larger overall budget
+		// could allow it to finish.
 		c.HTTP.Timeout = opt.Timeout
 	}
 	c.Logf = func(format string, args ...any) { a.debugf(format, args...) }
@@ -235,6 +245,10 @@ func (a *App) loadJobs(ctx context.Context, c *github.Client, store *cache.Store
 		if jobs, ok, err := store.LoadJobs(resolved.Repo, run.ID, run.Attempt); err == nil && ok {
 			a.debugf("using cached job metadata for run %d", run.ID)
 			return jobs, nil
+		} else if err != nil {
+			// The store reports corruption deliberately; refetching is the right
+			// recovery, but discarding the diagnosis leaves it invisible.
+			a.debugf("cached job metadata unreadable, refetching: %v", err)
 		}
 	}
 	jobs, err := c.ListJobs(ctx, resolved.Repo, run.ID, run.Attempt)
@@ -318,9 +332,12 @@ func exitCodeFor(err error) int {
 		return ExitInterrupted
 	case errors.Is(err, context.DeadlineExceeded):
 		return ExitNetwork
-	case errors.Is(err, discovery.ErrGitUnavailable), errors.Is(err, discovery.ErrNoGitHubRemote),
-		errors.Is(err, discovery.ErrAmbiguousRepo):
+	case errors.Is(err, discovery.ErrGitUnavailable):
 		return ExitUsage
+	case errors.Is(err, discovery.ErrNoGitHubRemote), errors.Is(err, discovery.ErrAmbiguousRepo):
+		// Environmental, like ErrNoMatchingRun: the invocation was well formed,
+		// the checkout just does not identify one repository.
+		return ExitUnavailable
 	default:
 		return ExitFailure
 	}
@@ -345,6 +362,21 @@ func (a *App) runCache(opt Options) int {
 		}
 		fmt.Fprintf(a.Stdout, "cleared cache at %s\n", dir)
 		return ExitOK
+	case "prune":
+		res, err := store.Prune(cache.PruneOptions{MaxBytes: opt.MaxSize, MaxAge: opt.MaxAge})
+		if err != nil {
+			a.errorf("rnv: %v", err)
+			return ExitFailure
+		}
+		fmt.Fprintf(a.Stdout, "pruned cache at %s\n", dir)
+		fmt.Fprintf(a.Stdout, "runs:    %d removed (%d files, %s)\n", res.Runs, res.Files, humanBytes(res.Bytes))
+		if res.Orphans > 0 {
+			fmt.Fprintf(a.Stdout, "orphans: %d log bodies without a record (%s)\n", res.Orphans, humanBytes(res.OrphanBytes))
+		}
+		if res.Skipped > 0 {
+			fmt.Fprintf(a.Stdout, "skipped: %d entr(ies) that could not be pruned\n", res.Skipped)
+		}
+		return ExitOK
 	default:
 		info, err := store.Info()
 		if err != nil {
@@ -355,6 +387,9 @@ func (a *App) runCache(opt Options) int {
 		fmt.Fprintf(a.Stdout, "runs:  %d\n", info.Runs)
 		fmt.Fprintf(a.Stdout, "files: %d\n", info.Files)
 		fmt.Fprintf(a.Stdout, "size:  %s\n", humanBytes(info.Bytes))
+		if info.Errors > 0 {
+			fmt.Fprintf(a.Stdout, "unreadable: %d entr(ies) skipped\n", info.Errors)
+		}
 		return ExitOK
 	}
 }

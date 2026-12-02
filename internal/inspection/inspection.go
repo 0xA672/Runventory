@@ -455,9 +455,33 @@ func (r *lineRing) snapshot() []Line {
 	return out
 }
 
+// openMatch is one match still collecting after-context.
 type openMatch struct {
 	idx       int
 	remaining int
+}
+
+// EachLine calls fn for every line of r without its trailing newline, stopping
+// as soon as fn returns false or the input ends. truncated reports that the line
+// exceeded maxLine and line holds only its prefix; the slice is reused between
+// calls and must not be retained by fn.
+//
+// Unlike StreamFilter this does not count or keep anything, so a caller that
+// only needs the first N lines reads no further than the line after the Nth.
+func EachLine(r io.Reader, maxLine int, fn func(line []byte, truncated bool) bool) error {
+	sc := newLineScanner(r, maxLine)
+	for {
+		line, truncated, err := sc.nextBytes()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !fn(line, truncated) {
+			return nil
+		}
+	}
 }
 
 // StreamFilter scans r line by line and returns the result Filter produces for

@@ -87,32 +87,8 @@ func (a *App) printRawLog(opt Options, res retrieval.JobResult) {
 	defer f.Close()
 
 	if opt.Limit > 0 {
-		// Counting the lines means scanning the file; keeping only the first
-		// opt.Limit matches keeps the scan itself bounded.
-		fr, err := inspection.StreamFilter(f, inspection.FilterOptions{MaxMatches: opt.Limit},
-			inspection.DefaultMaxLineBytes)
-		if err != nil {
-			a.errorf("rnv: cannot read log for %s: %v", res.Job.Name, err)
-			return
-		}
-		a.reportLongLines(res, fr.TruncatedLines)
-		// The cap only allows a "fits entirely" decision while the file is
-		// proven to hold nothing past what was scanned. That is certain once
-		// the scan consumed the whole file; otherwise a line-counting scan
-		// cannot distinguish "exactly at the cap" from "more lines follow".
-		if fr.MatchCount > opt.Limit || (fr.MatchCount == opt.Limit && !a.consumeRest(f, res.Job.Name)) {
-			for _, m := range fr.Matches {
-				fmt.Fprintln(a.Stdout, m.Text)
-			}
-			a.errorf("rnv: truncated %s: showing first %d of %d lines (full log: %s)",
-				res.Job.Name, opt.Limit, fr.MatchCount, res.Path)
-			return
-		}
-		// Under the limit: rewind and emit the log unchanged.
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			a.errorf("rnv: cannot read log for %s: %v", res.Job.Name, err)
-			return
-		}
+		a.printFirstLines(f, res, opt.Limit)
+		return
 	}
 
 	tail := &lastByteWriter{w: a.Stdout}
@@ -122,6 +98,55 @@ func (a *App) printRawLog(opt Options, res retrieval.JobResult) {
 	}
 	if tail.n > 0 && tail.last != '\n' {
 		fmt.Fprintln(a.Stdout)
+	}
+}
+
+// printFirstLines streams at most limit lines and reports on stderr whether more
+// remain. It reads the log once: the line after the last emitted one is the only
+// look-ahead needed, so the scan never runs past cap+1 lines and no rewind is
+// required. Because the scan never stops early, an at-the-cap log is
+// indistinguishable from a longer one without that extra line — reading it is
+// the decision.
+func (a *App) printFirstLines(f *os.File, res retrieval.JobResult, limit int) {
+	var (
+		emitted   int
+		longLines int
+		more      bool
+		writeErr  bool
+	)
+	err := inspection.EachLine(f, inspection.DefaultMaxLineBytes, func(line []byte, truncated bool) bool {
+		if emitted >= limit {
+			more = true
+			return false
+		}
+		if truncated {
+			longLines++
+		}
+		if _, err := a.Stdout.Write(line); err != nil {
+			writeErr = true
+			return false
+		}
+		if _, err := a.Stdout.Write([]byte{'\n'}); err != nil {
+			writeErr = true
+			return false
+		}
+		emitted++
+		return true
+	})
+	if err != nil {
+		a.errorf("rnv: cannot read log for %s: %v", res.Job.Name, err)
+		return
+	}
+	if writeErr {
+		a.errorf("rnv: cannot write log for %s", res.Job.Name)
+		return
+	}
+	a.reportLongLines(res, longLines)
+	if more {
+		// No total is reported: counting it would require scanning the rest of
+		// the file, which is the cost --limit exists to avoid.
+		a.errorf("rnv: truncated %s: showing first %d lines (more remain); full log: %s",
+			res.Job.Name, limit, res.Path)
 	}
 }
 
@@ -140,28 +165,6 @@ func (l *lastByteWriter) Write(p []byte) (int, error) {
 		l.n += int64(n)
 	}
 	return n, err
-}
-
-// consumeRest drains f to EOF and reports whether it was already at EOF. A
-// caller that stopped scanning a log at a cap uses it to tell "there was
-// nothing beyond the cap" from "the cap hid more lines" without re-reading what
-// the scan already consumed.
-func (a *App) consumeRest(f *os.File, jobName string) bool {
-	buf := make([]byte, 32*1024)
-	for {
-		n, err := f.Read(buf)
-		if n > 0 {
-			// At least one byte past the cap: there is more log to show.
-			return false
-		}
-		if err == io.EOF {
-			return true
-		}
-		if err != nil {
-			a.errorf("rnv: cannot read log for %s: %v", jobName, err)
-			return false
-		}
-	}
 }
 
 func (a *App) printMatches(opt Options, res retrieval.JobResult) {
@@ -197,13 +200,25 @@ func (a *App) printMatches(opt Options, res retrieval.JobResult) {
 		if i > 0 {
 			fmt.Fprintln(a.Stdout)
 		}
-		for _, c := range m.Before {
+		before, after := len(m.Before), len(m.After)
+		if opt.Limit > 0 {
+			remaining := opt.Limit - printed
+			if before+1+after > remaining {
+				// A whole block no longer fits. Drop the trailing after-context
+				// first, then the earliest before-context lines, but always keep
+				// the match line so a truncated block never hides what matched.
+				before = min(before, remaining-1)
+				after = min(after, remaining-1-before)
+				truncated = true
+			}
+		}
+		for _, c := range m.Before[len(m.Before)-before:] {
 			fmt.Fprintf(a.Stdout, "%s:%d- %s\n", res.Job.Name, c.Number, c.Text)
 			printed++
 		}
 		fmt.Fprintf(a.Stdout, "%s:%d: %s\n", res.Job.Name, m.Line, m.Text)
 		printed++
-		for _, c := range m.After {
+		for _, c := range m.After[:after] {
 			fmt.Fprintf(a.Stdout, "%s:%d- %s\n", res.Job.Name, c.Number, c.Text)
 			printed++
 		}
@@ -230,14 +245,21 @@ func (a *App) cmdExport(ctx context.Context, opt Options, client *github.Client,
 	if err != nil {
 		return a.fail(err)
 	}
-	rep := a.buildReport(resolved, selected, res.Jobs, a.extractFindings(resolved, res.Jobs))
+	rep := a.buildReport(resolved, selected, res.Jobs, a.extractFindings(opt, res.Jobs))
 
 	target := opt.Out
 	if target == "" {
 		target = "ci-report"
 	}
 	var singleID int64
-	if opt.Job != "" && len(selected) == 1 && strings.HasSuffix(strings.ToLower(target), ".log") {
+	if strings.HasSuffix(strings.ToLower(target), ".log") {
+		// A .log target names one file, so it can only carry one job's log.
+		// Silently creating a directory called "out.log" hides that mismatch.
+		if len(selected) != 1 {
+			a.errorf("rnv: -o %s requires exactly one job; %d selected (drop the .log suffix or narrow --job)",
+				target, len(selected))
+			return ExitUsage
+		}
 		singleID = selected[0].ID
 	}
 

@@ -54,11 +54,23 @@ type Options struct {
 
 	Concurrency int
 	MaxLogBytes int64
+	// MaxSize and MaxAge bound `cache prune`; zero disables that bound.
+	MaxSize int64
+	MaxAge  time.Duration
+	// Findings selects which logs are scanned for heuristic findings:
+	// FindingsFailed (the default) or FindingsAll.
+	Findings string
 
 	// seen records the flags given explicitly, so per-command validation can
 	// tell "not specified" from "specified with a zero value".
 	seen map[string]bool
 }
+
+// --findings values: which retrieved logs are scanned for error lines.
+const (
+	FindingsFailed = "failed"
+	FindingsAll    = "all"
+)
 
 var boolFlags = map[string]bool{
 	"failed":   true,
@@ -94,6 +106,9 @@ var valueFlags = map[string]bool{
 	"base-url":      true,
 	"concurrency":   true,
 	"max-log-bytes": true,
+	"findings":      true,
+	"max-size":      true,
+	"max-age":       true,
 }
 
 var commands = map[string]bool{
@@ -112,6 +127,7 @@ func ParseArgs(args []string) (Options, error) {
 		Timeout:     120 * time.Second,
 		Concurrency: 4,
 		MaxLogBytes: 256 << 20,
+		Findings:    FindingsFailed,
 	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -214,6 +230,9 @@ var commandOnlyFlags = []struct {
 	{"out", []string{"export"}},
 	{"force", []string{"export"}},
 	{"no-logs", []string{"show"}},
+	{"findings", []string{"show", "job", "export"}},
+	{"max-size", []string{"cache"}},
+	{"max-age", []string{"cache"}},
 }
 
 // validateFlags rejects command-specific flags given to a command that cannot
@@ -306,6 +325,24 @@ func setValue(opt *Options, name, val string) error {
 		opt.Format = strings.ToLower(val)
 	case "out", "output":
 		opt.Out = val
+	case "findings":
+		v := strings.ToLower(val)
+		if v != FindingsAll && v != FindingsFailed {
+			return fmt.Errorf("--findings expects %q or %q, got %q", FindingsFailed, FindingsAll, val)
+		}
+		opt.Findings = v
+	case "max-size":
+		n, err := strconv.ParseInt(val, 10, 64)
+		if err != nil || n < 0 {
+			return fmt.Errorf("--max-size expects a non-negative byte count, got %q", val)
+		}
+		opt.MaxSize = n
+	case "max-age":
+		d, err := time.ParseDuration(val)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("--max-age expects a duration such as 24h, got %q", val)
+		}
+		opt.MaxAge = d
 	case "timeout":
 		d, err := parseDuration(val)
 		if err != nil {
@@ -403,17 +440,22 @@ func (o *Options) normalize() error {
 		}
 	case "cache":
 		if len(pos) > 1 {
-			return fmt.Errorf("cache takes at most one action (info or clear)")
+			return fmt.Errorf("cache takes at most one action (info, clear or prune)")
 		}
 		if len(pos) == 1 {
 			switch pos[0] {
-			case "info", "clear":
+			case "info", "clear", "prune":
 			default:
-				return fmt.Errorf("unknown cache action %q (expected info or clear)", pos[0])
+				return fmt.Errorf("unknown cache action %q (expected info, clear or prune)", pos[0])
 			}
 			o.Positional = pos
 		} else {
 			o.Positional = []string{"info"}
+		}
+		if o.Positional[0] != "prune" {
+			if o.seen["max-size"] || o.seen["max-age"] {
+				return fmt.Errorf("--max-size and --max-age only apply to `cache prune`")
+			}
 		}
 	}
 
@@ -480,12 +522,23 @@ Export:
   -o, --out <path>       Target directory (default: ci-report) or .log file
   --force                Replace an existing export target
 
+Cache:
+  rnv cache info         Summarize the cache
+  rnv cache clear        Remove every cached entry
+  rnv cache prune        Evict oldest runs and drop orphaned log bodies
+  --max-size <bytes>     Reduce the cache to this size, oldest first
+  --max-age <duration>   Remove runs not touched for this long, e.g. 168h
+
 Network:
-  --timeout <duration>   Per-request and overall deadline, e.g. 90s or 10m
-                         (default 120s; raise it for slow log downloads)
+  --timeout <duration>   Overall deadline for the whole command, e.g. 90s or 10m
+                         (default 120s; raise it for slow log downloads). It
+                         also caps a single request, so a slow download is not
+                         cut short at the transport default.
   --concurrency <n>      Parallel log downloads, 1-8 (default 4)
   --max-log-bytes <n>    Cap on one log, both downloaded and extracted
                          (default 268435456, i.e. 256 MiB)
+  --findings <scope>     Which logs are scanned for error lines: failed
+                         (default) or all (show, job, export)
   --base-url <url>       GitHub API base URL (default https://api.github.com)
   --token <token>        GitHub token (prefer GH_TOKEN or GITHUB_TOKEN)
   --cache-dir <path>     Cache directory override

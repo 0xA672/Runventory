@@ -30,7 +30,7 @@ func (a *App) cmdShow(ctx context.Context, opt Options, client *github.Client, s
 		}
 		results = res.Jobs
 	}
-	rep := a.buildReport(resolved, jobs, results, a.extractFindings(resolved, results))
+	rep := a.buildReport(resolved, jobs, results, a.extractFindings(opt, results))
 	if code := a.writeReport(rep, opt); code != ExitOK {
 		return code
 	}
@@ -111,7 +111,13 @@ func (a *App) cmdJob(ctx context.Context, opt Options, client *github.Client, st
 	if err != nil {
 		return a.fail(err)
 	}
-	rep := a.buildReport(resolved, selected, res.Jobs, a.extractFindings(resolved, res.Jobs))
+	if len(res.Jobs) == 0 {
+		// Retrieval is expected to return one result per selected job; a missing
+		// result is a bug, but an index panic would exit 2 and read as a usage
+		// error to scripts.
+		return a.fail(fmt.Errorf("retrieval returned no result for job %s", job.Name))
+	}
+	rep := a.buildReport(resolved, selected, res.Jobs, a.extractFindings(opt, res.Jobs))
 	jobReport := rep.Jobs[0]
 
 	if opt.Format == "json" {
@@ -189,27 +195,27 @@ func (a *App) printLogTail(logPath string, n int) {
 	}
 }
 
-// findingsConcurrency bounds how many logs are scanned at once. Scanning is
-// I/O- and CPU-bound per log but independent across logs, so the per-job limit
-// matters far less than not serializing a large run.
-const findingsConcurrency = 4
-
 // extractFindings streams retrieved logs and extracts heuristic error lines.
 // Jobs are scanned concurrently: each log is independent and a run can hold
-// dozens of multi-megabyte logs, so a serial scan is pure added latency.
-func (a *App) extractFindings(resolved discovery.Resolved, results []retrieval.JobResult) map[int64][]inspection.Finding {
+// dozens of multi-megabyte logs, so a serial scan is pure added latency. The
+// same --concurrency bound as retrieval is used, because both compete for the
+// same machine resources.
+//
+// By default only failed jobs are scanned: their logs carry the diagnostic value,
+// while a green run's logs are often its largest and least interesting share.
+// --findings all scans every retrieved log.
+func (a *App) extractFindings(opt Options, results []retrieval.JobResult) map[int64][]inspection.Finding {
 	out := make(map[int64][]inspection.Finding, len(results))
-	type findingResult = struct {
-		jobID int64
-		fs    []inspection.Finding
-	}
 	var (
 		mu  sync.Mutex
 		wg  sync.WaitGroup
-		sem = make(chan struct{}, findingsConcurrency)
+		sem = make(chan struct{}, findingsParallelism(opt))
 	)
 	for _, res := range results {
 		if !res.State.Retrieved() || res.Path == "" {
+			continue
+		}
+		if opt.Findings != FindingsAll && !conclusionFailed(res.Job.Conclusion) {
 			continue
 		}
 		wg.Add(1)
@@ -233,6 +239,26 @@ func (a *App) extractFindings(resolved discovery.Resolved, results []retrieval.J
 	}
 	wg.Wait()
 	return out
+}
+
+// findingsParallelism returns a usable worker count for the findings scan.
+func findingsParallelism(opt Options) int {
+	n := opt.Concurrency
+	if n <= 0 {
+		n = 4
+	}
+	return n
+}
+
+// conclusionFailed reports whether a job's conclusion counts as a failure for
+// the purpose of selecting logs to scan.
+func conclusionFailed(conclusion string) bool {
+	switch conclusion {
+	case "failure", "timed_out", "startup_failure":
+		return true
+	default:
+		return false
+	}
 }
 
 func (a *App) writeReport(rep *report.Report, opt Options) int {

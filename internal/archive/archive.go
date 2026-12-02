@@ -141,6 +141,12 @@ func ReadZip(path string, lim Limits) ([]File, error) {
 			return nil, fmt.Errorf("archive entry %q exceeds %d bytes", f.Name, lim.MaxFileBytes)
 		}
 		total += int64(len(data))
+		// validateEntry only saw the declared size, which an archive can forge.
+		// This check is the actual-bytes enforcement for ReadZip; ExtractTo
+		// enforces the same bound structurally through capWriter.
+		if total > lim.MaxTotalBytes {
+			return nil, fmt.Errorf("archive expands beyond %d bytes", lim.MaxTotalBytes)
+		}
 		files = append(files, File{Name: f.Name, Data: data})
 	}
 	return files, nil

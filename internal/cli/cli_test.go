@@ -339,6 +339,18 @@ func TestExportSingleJobFile(t *testing.T) {
 	}
 }
 
+func TestExportLogTargetRequiresOneJob(t *testing.T) {
+	e := newTestEnv(t)
+	target := filepath.Join(e.workDir, "out.log")
+	code, _, errOut := e.run("export", "-o", target)
+	if code != ExitUsage {
+		t.Fatalf("exit = %d, want %d (stderr: %s)", code, ExitUsage, errOut)
+	}
+	if _, err := os.Stat(target); err == nil {
+		t.Fatalf("a filesystem entry named out.log was created")
+	}
+}
+
 func TestIncompleteRetrievalExitCode(t *testing.T) {
 	e := newTestEnv(t)
 	e.gh.missingLogs[2] = true
@@ -504,6 +516,32 @@ func TestCacheInfoAndClear(t *testing.T) {
 	}
 }
 
+func TestCachePrune(t *testing.T) {
+	e := newTestEnv(t)
+	if code, _, errOut := e.run(); code != ExitOK {
+		t.Fatalf("warm-up run failed: %d %s", code, errOut)
+	}
+	code, out, errOut := e.run("cache", "prune", "--max-age", "1h")
+	if code != ExitOK {
+		t.Fatalf("cache prune exit = %d, stderr = %s", code, errOut)
+	}
+	if !strings.Contains(out, "pruned cache") || !strings.Contains(out, "runs:") {
+		t.Fatalf("cache prune output:\n%s", out)
+	}
+	// A generous bound must leave the warm cache in place.
+	code, out, errOut = e.run("cache", "prune", "--max-size", "1000000000")
+	if code != ExitOK {
+		t.Fatalf("cache prune exit = %d, stderr = %s", code, errOut)
+	}
+	if !strings.Contains(out, "runs:    0 removed") {
+		t.Fatalf("a large bound evicted entries:\n%s", out)
+	}
+	// The bounds belong to prune only.
+	if code, _, _ := e.run("cache", "info", "--max-size", "10"); code != ExitUsage {
+		t.Fatalf("cache info --max-size exit = %d, want %d", code, ExitUsage)
+	}
+}
+
 func TestSecondRunUsesCache(t *testing.T) {
 	e := newTestEnv(t)
 	if code, _, errOut := e.run(); code != ExitOK {
@@ -550,8 +588,34 @@ func TestTruncationIsReported(t *testing.T) {
 	if strings.Count(strings.TrimSpace(out), "\n") != 1 {
 		t.Fatalf("expected 2 lines, got:\n%s", out)
 	}
-	if !strings.Contains(errOut, "truncated") || !strings.Contains(errOut, "full log") {
-		t.Fatalf("truncation not reported: %s", errOut)
+	// The scan stops at the cap, so no total is known: the message must not
+	// claim one (it used to say "first 2 of 2 lines" for a 3-line log).
+	const want = "rnv: truncated test-windows: showing first 2 lines (more remain); full log: "
+	if !strings.Contains(errOut, want) {
+		t.Fatalf("truncation message = %q, want it to contain %q", errOut, want)
+	}
+	if strings.Contains(errOut, " of ") {
+		t.Fatalf("truncation message still claims a total: %s", errOut)
+	}
+}
+
+// A cap that lands inside a match block must not overshoot --limit: the
+// after-context goes first, then leading context, and the match line is kept.
+func TestLimitTruncatesWithinMatchBlock(t *testing.T) {
+	e := newTestEnv(t)
+	e.gh.logs[2] = "step 1\nsome error: boom\nstep 3\n"
+	code, out, errOut := e.run("logs", "--job", "test-windows", "--grep", "error", "--context", "1", "--limit", "2")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	if got := strings.Count(strings.TrimSpace(out), "\n") + 1; got != 2 {
+		t.Fatalf("printed %d lines, want exactly 2:\n%s", got, out)
+	}
+	if !strings.Contains(out, "test-windows:2: some error: boom") {
+		t.Fatalf("match line dropped when the cap hit the block:\n%s", out)
+	}
+	if strings.Contains(out, "test-windows:3- step 3") {
+		t.Fatalf("after-context kept past the cap:\n%s", out)
 	}
 }
 
@@ -666,8 +730,11 @@ func TestExitCodeForAmbiguousSelection(t *testing.T) {
 	if got := exitCodeFor(discovery.ErrNoMatchingRun); got != ExitUnavailable {
 		t.Fatalf("no-match exit = %d, want %d", got, ExitUnavailable)
 	}
-	if got := exitCodeFor(discovery.ErrAmbiguousRepo); got != ExitUsage {
-		t.Fatalf("ambiguous repo exit = %d, want %d", got, ExitUsage)
+	if got := exitCodeFor(discovery.ErrAmbiguousRepo); got != ExitUnavailable {
+		t.Fatalf("ambiguous repo exit = %d, want %d", got, ExitUnavailable)
+	}
+	if got := exitCodeFor(discovery.ErrNoGitHubRemote); got != ExitUnavailable {
+		t.Fatalf("no-remote exit = %d, want %d", got, ExitUnavailable)
 	}
 }
 
@@ -712,6 +779,23 @@ func TestNoLogsOnRunWithoutJobsIsNotAFailure(t *testing.T) {
 	code, _, errOut := e.run("--no-logs")
 	if code != ExitOK {
 		t.Fatalf("show --no-logs exit = %d, want 0 (stderr: %s)", code, errOut)
+	}
+	// Machine-readable output must stay parseable on every exit-0 path.
+	code, out, errOut := e.run("--no-logs", "--format", "json")
+	if code != ExitOK {
+		t.Fatalf("show --no-logs --format json exit = %d (stderr: %s)", code, errOut)
+	}
+	if !json.Valid([]byte(out)) {
+		t.Fatalf("json output is not a valid document:\n%s", out)
+	}
+	var doc struct {
+		Jobs []json.RawMessage `json:"jobs"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("json output does not decode: %v\n%s", err, out)
+	}
+	if len(doc.Jobs) != 0 {
+		t.Fatalf("jobs = %d, want an empty list", len(doc.Jobs))
 	}
 	code, _, _ = e.run()
 	if code != ExitUnavailable {

@@ -2,14 +2,20 @@
 package cache
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/0xA672/rnv/internal/fsutil"
 	"github.com/0xA672/rnv/internal/github"
@@ -17,7 +23,9 @@ import (
 
 // Version is part of the on-disk layout. Bumping it invalidates old entries.
 // v2: path components are case-folded and charset-filtered.
-const Version = "v2"
+// v3: components keep unicode letters/digits and gain a digest suffix when the
+// sanitized form is lossy or longer than maxComponentBytes.
+const Version = "v3"
 
 // Store is a local cache rooted at a directory.
 type Store struct {
@@ -50,6 +58,10 @@ func sanitize(part string) string {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
 			r == '-', r == '_', r == '.':
 			b.WriteRune(r)
+		case unicode.IsLetter(r), unicode.IsDigit(r):
+			// Preserve letters and digits outside ASCII: replacing them would
+			// merge distinct repository names into one path component.
+			b.WriteRune(r)
 		default:
 			b.WriteByte('_')
 		}
@@ -61,12 +73,46 @@ func sanitize(part string) string {
 	s := strings.ToLower(strings.TrimRight(b.String(), "."))
 	if strings.Trim(s, ".") == "" {
 		// "", ".", ".." and friends name nothing and could traverse.
-		return "_"
+		return "_" + shortHash(part)
 	}
 	if isWindowsReservedName(s) {
-		return "_" + s
+		s = "_" + s
+	}
+	// The component is either lossy (the sanitized form differs from a plain
+	// lowercased input, so two distinct names could map to it) or too long to
+	// be a safe path element. Binding it to the original's digest keeps the
+	// mapping injective and every component within filesystem limits.
+	if s != strings.ToLower(part) || len(s) > maxComponentBytes {
+		return shortenWithHash(s, shortHash(part))
 	}
 	return s
+}
+
+const (
+	// maxComponentBytes keeps a single path component well under NAME_MAX (255)
+	// and leaves room for the hash suffix and the cache path above it.
+	maxComponentBytes = 64
+	hashHexLen        = 8
+)
+
+// shortHash returns a short, stable hex digest of part.
+func shortHash(part string) string {
+	sum := sha256.Sum256([]byte(part))
+	return hex.EncodeToString(sum[:])[:hashHexLen]
+}
+
+// shortenWithHash appends "-<hash>" to s, trimming s first so the result fits
+// maxComponentBytes without cutting a multi-byte rune in half.
+func shortenWithHash(s, hash string) string {
+	suffix := "-" + hash
+	budget := maxComponentBytes - len(suffix)
+	if len(s) > budget {
+		s = s[:budget]
+		for len(s) > 0 && !utf8.ValidString(s) {
+			s = s[:len(s)-1]
+		}
+	}
+	return s + suffix
 }
 
 // isWindowsReservedName reports whether s names a reserved Windows device. The
@@ -295,12 +341,224 @@ func (s *Store) Clear() error {
 	return os.RemoveAll(versionDir)
 }
 
+// PruneOptions bounds the cache. A zero field disables that bound; the orphan
+// sweep always runs.
+type PruneOptions struct {
+	// MaxBytes is the total size the cache is reduced to, oldest first.
+	MaxBytes int64
+	// MaxAge removes runs whose newest byte is older than this.
+	MaxAge time.Duration
+}
+
+// PruneResult reports what a prune pass removed.
+type PruneResult struct {
+	Runs        int
+	Files       int
+	Bytes       int64
+	Orphans     int
+	OrphanBytes int64
+	Skipped     int
+}
+
+type runMeta struct {
+	path  string
+	size  int64
+	files int
+	at    time.Time
+}
+
+// Prune evicts runs by age and total size, oldest first, and removes log bodies
+// left behind by a crash between the body write and its record. Eviction renames
+// the run directory away before deleting it, so a concurrent reader's ENOENT
+// surfaces as the ordinary cache-miss path instead of a half-deleted entry.
+func (s *Store) Prune(opt PruneOptions) (PruneResult, error) {
+	var res PruneResult
+	runsDir := filepath.Join(s.Root, Version)
+	owners, err := os.ReadDir(runsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return res, nil
+		}
+		return res, err
+	}
+
+	var runs []runMeta
+	for _, owner := range owners {
+		if !owner.IsDir() {
+			continue
+		}
+		ownerDir := filepath.Join(runsDir, owner.Name())
+		repos, err := os.ReadDir(ownerDir)
+		if err != nil {
+			res.Skipped++
+			continue
+		}
+		for _, repo := range repos {
+			if !repo.IsDir() {
+				continue
+			}
+			repoDir := filepath.Join(ownerDir, repo.Name())
+			entries, err := os.ReadDir(repoDir)
+			if err != nil {
+				res.Skipped++
+				continue
+			}
+			for _, entry := range entries {
+				if !entry.IsDir() {
+					continue
+				}
+				dir := filepath.Join(repoDir, entry.Name())
+				orphans, orphanBytes, err := sweepOrphanBodies(dir)
+				if err != nil {
+					res.Skipped++
+					continue
+				}
+				res.Orphans += orphans
+				res.OrphanBytes += orphanBytes
+				meta, err := scanRun(dir)
+				if err != nil {
+					res.Skipped++
+					continue
+				}
+				meta.size -= orphanBytes
+				if meta.size < 0 {
+					meta.size = 0
+				}
+				meta.files -= orphans
+				if meta.files < 0 {
+					meta.files = 0
+				}
+				runs = append(runs, meta)
+			}
+		}
+	}
+
+	// Oldest first: age eviction is exact, size eviction takes from the tail.
+	sort.Slice(runs, func(i, j int) bool { return runs[i].at.Before(runs[j].at) })
+	var total int64
+	for _, r := range runs {
+		total += r.size
+	}
+	now := time.Now()
+	for _, r := range runs {
+		tooOld := opt.MaxAge > 0 && !r.at.IsZero() && now.Sub(r.at) > opt.MaxAge
+		tooBig := opt.MaxBytes > 0 && total > opt.MaxBytes
+		if !tooOld && !tooBig {
+			continue
+		}
+		if err := s.removeRunDir(r.path); err != nil {
+			res.Skipped++
+			continue
+		}
+		res.Runs++
+		res.Files += r.files
+		res.Bytes += r.size
+		total -= r.size
+	}
+	return res, nil
+}
+
+// sweepOrphanBodies removes log bodies with no record beside them. A record
+// without a body is a documented, meaningful state (the log was never
+// retrieved), so it is left alone.
+func sweepOrphanBodies(runDir string) (files int, bytes int64, err error) {
+	jobsDir := filepath.Join(runDir, "jobs")
+	entries, err := os.ReadDir(jobsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, 0, nil
+		}
+		return 0, 0, err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".log") {
+			continue
+		}
+		record := strings.TrimSuffix(name, ".log") + ".json"
+		if fsutil.Exists(filepath.Join(jobsDir, record)) {
+			continue
+		}
+		var size int64
+		if info, infoErr := entry.Info(); infoErr == nil {
+			size = info.Size()
+		}
+		if rmErr := os.Remove(filepath.Join(jobsDir, name)); rmErr != nil {
+			continue
+		}
+		files++
+		bytes += size
+	}
+	return files, bytes, nil
+}
+
+// scanRun measures one run directory and dates it by its cached metadata, or by
+// its newest file when the metadata is missing or unreadable.
+func scanRun(runDir string) (runMeta, error) {
+	meta := runMeta{path: runDir}
+	err := filepath.WalkDir(runDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if errors.Is(walkErr, fs.ErrNotExist) {
+				return nil
+			}
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return nil
+		}
+		meta.files++
+		meta.size += info.Size()
+		if info.ModTime().After(meta.at) {
+			meta.at = info.ModTime()
+		}
+		return nil
+	})
+	if err != nil {
+		return meta, err
+	}
+	var entry RunEntry
+	if ok, readErr := readJSON(filepath.Join(runDir, "run.json"), &entry); readErr == nil && ok && !entry.CachedAt.IsZero() {
+		meta.at = entry.CachedAt
+	}
+	return meta, nil
+}
+
+// removeRunDir detaches a run directory with a rename before deleting it, so a
+// concurrent process sees a plain missing entry rather than a partial tree.
+func (s *Store) removeRunDir(dir string) error {
+	runsDir := filepath.Join(s.Root, Version)
+	if !fsutil.IsWithin(dir, runsDir) {
+		return fmt.Errorf("refusing to prune %s: outside the cache", dir)
+	}
+	trash := filepath.Join(s.Root, "trash", fmt.Sprintf("%d", os.Getpid()))
+	if err := os.MkdirAll(trash, 0o700); err != nil {
+		return err
+	}
+	dst := filepath.Join(trash, fmt.Sprintf("%d-%s", time.Now().UnixNano(), filepath.Base(dir)))
+	if err := os.Rename(dir, dst); err != nil {
+		// Another process may be pruning the same entry; a direct remove is the
+		// only way to make progress, and a lost race is harmless.
+		return os.RemoveAll(dir)
+	}
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	return nil
+}
+
 // Info summarizes the cache.
 type Info struct {
 	Root  string
 	Runs  int
 	Files int
 	Bytes int64
+	// Errors counts entries that could not be read. A single unreadable file or
+	// one deleted by a concurrent `cache clear` must not abort the summary.
+	Errors int
 }
 
 // Info walks the cache and reports its size.
@@ -338,7 +596,8 @@ func (s *Store) Info() (Info, error) {
 				info.Runs++
 				files, bytes, err := fsutil.DirSize(filepath.Join(repoDir, run.Name()))
 				if err != nil {
-					return info, err
+					info.Errors++
+					continue
 				}
 				info.Files += files
 				info.Bytes += bytes

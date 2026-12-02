@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/0xA672/rnv/internal/fsutil"
 	"github.com/0xA672/rnv/internal/github"
 )
 
@@ -142,31 +144,72 @@ func TestDefaultDirOverride(t *testing.T) {
 func TestSanitizeSegments(t *testing.T) {
 	store := New("/root")
 	dir := store.RunDir(github.Repo{Owner: "../../etc", Name: ".."}, 1, 1)
-	want := filepath.Join("v2", ".._.._etc", "_")
-	if !strings.Contains(dir, want) {
-		t.Fatalf("dir = %s, want to contain %s", dir, want)
+	rel, err := filepath.Rel(filepath.Join("/root", Version), dir)
+	if err != nil {
+		t.Fatalf("rel: %v", err)
+	}
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "." || part == ".." {
+			t.Fatalf("unsafe segment %q in %s", part, rel)
+		}
+		if len(part) > maxComponentBytes {
+			t.Fatalf("segment %q is %d bytes, over the %d limit", part, len(part), maxComponentBytes)
+		}
 	}
 }
 
 func TestSanitizeHardening(t *testing.T) {
-	cases := map[string]string{
-		"NUL":     "_nul",
-		"NUL.txt": "_nul.txt",
-		"con":     "_con",
-		"Com1":    "_com1",
-		"lpt9":    "_lpt9",
-		"com0":    "com0", // only COM1-COM9 are reserved
-		"repo.":   "repo",
-		"C:\\tmp": "c__tmp",
-		"a b":     "a_b",
-		"..":      "_",
-		"":        "_",
-		"Owner":   "owner",
+	// Inputs that sanitize losslessly keep their plain form.
+	unchanged := map[string]string{
+		"com0":  "com0", // only COM1-COM9 are reserved
+		"Owner": "owner",
+		"a-b_c": "a-b_c",
 	}
-	for in, want := range cases {
+	for in, want := range unchanged {
 		if got := sanitize(in); got != want {
 			t.Fatalf("sanitize(%q) = %q, want %q", in, got, want)
 		}
+	}
+
+	// A lossy transform must stay injective: no two distinct inputs may map to
+	// one component, or the cache would serve one repo's data for another's.
+	lossy := []string{
+		"NUL", "NUL.txt", "con", "Com1", "lpt9", "repo.", "C:\\tmp", "a b",
+		"..", "", "my repo", "my_repo", "my.repo", "仓库", "仓库/",
+	}
+	seen := make(map[string]string, len(lossy))
+	for _, in := range lossy {
+		got := sanitize(in)
+		if prev, ok := seen[got]; ok {
+			t.Fatalf("sanitize(%q) and sanitize(%q) both = %q", prev, in, got)
+		}
+		seen[got] = in
+		if len(got) > maxComponentBytes {
+			t.Fatalf("sanitize(%q) is %d bytes, over the %d limit", in, len(got), maxComponentBytes)
+		}
+	}
+	if got := sanitize("NUL"); !strings.HasPrefix(got, "_nul-") {
+		t.Fatalf("sanitize(NUL) = %q, want the reserved prefix plus a digest", got)
+	}
+	if got := sanitize("my repo"); got == "my_repo" {
+		t.Fatalf("a lossy name aliased a literal one: %q", got)
+	}
+	// Unicode letters and digits survive, so distinct names stay distinct
+	// without needing a digest at all.
+	if got := sanitize("仓库"); got != "仓库" {
+		t.Fatalf("sanitize(仓库) = %q, want it preserved", got)
+	}
+	if got := sanitize("Ünïcode"); got != "ünïcode" {
+		t.Fatalf("sanitize(Ünïcode) = %q, want %q", got, "ünïcode")
+	}
+
+	long := strings.Repeat("a", 300)
+	got := sanitize(long)
+	if len(got) > maxComponentBytes {
+		t.Fatalf("long name = %d bytes, over the %d limit", len(got), maxComponentBytes)
+	}
+	if again := sanitize(long); again != got {
+		t.Fatalf("sanitize is not deterministic: %q vs %q", got, again)
 	}
 }
 
@@ -228,5 +271,120 @@ func TestCacheRejectsIncompleteRuns(t *testing.T) {
 	}
 	if _, ok, _ := store.LoadRun(repo, 7, 1); ok {
 		t.Fatal("run metadata for an incomplete run was cached")
+	}
+}
+
+// seedRun creates one completed run directory with a log and its record.
+func seedRun(t *testing.T, store *Store, repo github.Repo, runID int64, at time.Time, logBytes int) string {
+	t.Helper()
+	dir := store.RunDir(repo, runID, 1)
+	jobsDir := filepath.Join(dir, "jobs")
+	if err := os.MkdirAll(jobsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run := github.Run{ID: runID, Attempt: 1, Status: "completed", Conclusion: "failure"}
+	if err := writeJSON(filepath.Join(dir, "run.json"), RunEntry{CachedAt: at, Run: run}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(jobsDir, "1.log"), bytes.Repeat([]byte("a"), logBytes), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(jobsDir, "1.json"), LogRecord{JobID: 1, RetrievedAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestPruneRemovesRunsOlderThanMaxAge(t *testing.T) {
+	store := New(t.TempDir())
+	repo := testRepo()
+	old := seedRun(t, store, repo, 1, time.Now().Add(-48*time.Hour), 64)
+	fresh := seedRun(t, store, repo, 2, time.Now(), 64)
+
+	res, err := store.Prune(PruneOptions{MaxAge: 24 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Runs != 1 {
+		t.Fatalf("removed %d runs, want 1", res.Runs)
+	}
+	if _, err := os.Stat(old); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old run survived the age bound: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("fresh run was removed: %v", err)
+	}
+}
+
+func TestPruneEvictsOldestToReachMaxBytes(t *testing.T) {
+	store := New(t.TempDir())
+	repo := testRepo()
+	old := seedRun(t, store, repo, 1, time.Now().Add(-2*time.Hour), 100)
+	fresh := seedRun(t, store, repo, 2, time.Now(), 100)
+
+	// Bound the cache at what the newest run alone occupies: the oldest must go
+	// and the newest must stay, which is exactly the eviction rule under test.
+	_, freshSize, err := fsutil.DirSize(fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := store.Prune(PruneOptions{MaxBytes: freshSize})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Runs != 1 {
+		t.Fatalf("removed %d runs, want 1", res.Runs)
+	}
+	if _, err := os.Stat(old); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("oldest run survived: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("newest run was evicted: %v", err)
+	}
+}
+
+func TestPruneSweepsOrphanBodiesOnly(t *testing.T) {
+	store := New(t.TempDir())
+	repo := testRepo()
+	dir := seedRun(t, store, repo, 1, time.Now(), 32)
+	jobsDir := filepath.Join(dir, "jobs")
+	// A body with no record is a crash artifact.
+	if err := os.WriteFile(filepath.Join(jobsDir, "2.log"), []byte("orphan"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A record with no body is a documented state: the log was never retrieved.
+	if err := writeJSON(filepath.Join(jobsDir, "3.json"), LogRecord{JobID: 3, State: "unavailable"}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := store.Prune(PruneOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Orphans != 1 {
+		t.Fatalf("orphans = %d, want 1", res.Orphans)
+	}
+	if _, err := os.Stat(filepath.Join(jobsDir, "2.log")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("orphan body survived: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(jobsDir, "1.log")); err != nil {
+		t.Fatalf("a recorded body was removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(jobsDir, "3.json")); err != nil {
+		t.Fatalf("a record without a body was removed: %v", err)
+	}
+	if res.Runs != 0 {
+		t.Fatalf("an unbounded prune removed %d runs, want 0", res.Runs)
+	}
+}
+
+func TestPruneOnEmptyCacheIsNoOp(t *testing.T) {
+	store := New(t.TempDir())
+	res, err := store.Prune(PruneOptions{MaxBytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res != (PruneResult{}) {
+		t.Fatalf("res = %+v, want zero", res)
 	}
 }

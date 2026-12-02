@@ -355,6 +355,61 @@ func TestExtractToRejectsForgedTotalSize(t *testing.T) {
 	}
 }
 
+// ReadZip buffers entries in memory, so it must never accumulate past the total
+// cap. Two independent mechanisms guarantee that: archive/zip itself refuses to
+// yield more than an entry's declared size (checksumReader returns ErrFormat),
+// and validateEntry caps the declared sizes cumulatively. ReadZip's own running
+// total is the third line of defence for any future reader that does not clamp.
+func TestReadZipRejectsForgedTotalSize(t *testing.T) {
+	var entries []rawZipEntry
+	for i := 0; i < 8; i++ {
+		entries = append(entries, rawZipEntry{
+			name:     fmt.Sprintf("%d_job.txt", i+1),
+			declared: 10,
+			data:     bytes.Repeat([]byte("a"), 1024),
+		})
+	}
+	path := writeRawZip(t, entries)
+
+	// A forged (understated) size is rejected; which layer rejects it is not
+	// part of the contract, only that nothing past the caps is ever buffered.
+	if _, err := ReadZip(path, Limits{MaxEntries: 32, MaxFileBytes: 2048, MaxTotalBytes: 600}); err == nil {
+		t.Fatal("expected a rejection for forged total size")
+	}
+}
+
+// Honest per-entry sizes that add up past MaxTotalBytes are rejected by the
+// declared-size check before any entry is read.
+func TestReadZipRejectsTotalOverrun(t *testing.T) {
+	var entries []rawZipEntry
+	for i := 0; i < 4; i++ {
+		entries = append(entries, rawZipEntry{
+			name:     fmt.Sprintf("%d_job.txt", i+1),
+			declared: 512,
+			data:     bytes.Repeat([]byte("a"), 512),
+		})
+	}
+	path := writeRawZip(t, entries)
+	_, err := ReadZip(path, Limits{MaxEntries: 32, MaxFileBytes: 1024, MaxTotalBytes: 600})
+	if err == nil {
+		t.Fatal("expected a rejection for a total overrun")
+	}
+	if !strings.Contains(err.Error(), "expands beyond") {
+		t.Fatalf("err = %v, want a total-cap rejection", err)
+	}
+}
+
+// A single entry whose declared size is small but whose payload is large is
+// rejected by the per-file cap in both readers.
+func TestReadZipRejectsForgedFileSize(t *testing.T) {
+	path := writeRawZip(t, []rawZipEntry{
+		{name: "1_job.txt", declared: 10, data: bytes.Repeat([]byte("a"), 4096)},
+	})
+	if _, err := ReadZip(path, Limits{MaxEntries: 4, MaxFileBytes: 512, MaxTotalBytes: 2048}); err == nil {
+		t.Fatal("expected a rejection for a forged entry size")
+	}
+}
+
 // Two entries that each exactly fill the per-file cap must still be joined by
 // one newline: the separator is not part of either entry's budget.
 func TestExtractToSeparatorNotChargedToEntryCap(t *testing.T) {

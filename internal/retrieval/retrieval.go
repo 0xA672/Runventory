@@ -17,6 +17,8 @@ import (
 	"github.com/0xA672/rnv/internal/cache"
 	"github.com/0xA672/rnv/internal/fsutil"
 	"github.com/0xA672/rnv/internal/github"
+	"github.com/0xA672/rnv/internal/parallel"
+	"github.com/0xA672/rnv/internal/textsafe"
 )
 
 // State is the retrieval outcome for one job or for a whole report. It is
@@ -52,19 +54,7 @@ type Options struct {
 	OnResult func(JobResult)
 }
 
-func (o Options) concurrency() int {
-	n := o.Concurrency
-	if n <= 0 {
-		n = 4
-	}
-	if n > 8 {
-		n = 8
-	}
-	if n > 1 {
-		return n
-	}
-	return 1
-}
+func (o Options) concurrency() int { return parallel.Workers(o.Concurrency) }
 
 func (o Options) maxLogBytes() int64 {
 	if o.MaxLogBytes <= 0 {
@@ -163,34 +153,50 @@ func Fetch(ctx context.Context, c *github.Client, store *cache.Store, repo githu
 
 func fetchOne(ctx context.Context, c *github.Client, store *cache.Store, repo github.Repo, run github.Run, attempt int, job github.Job, opt Options) JobResult {
 	jr := JobResult{Job: job}
+	logPath := store.LogPath(repo, run.ID, attempt, job.ID)
 
-	if !opt.Refresh {
-		rec, ok, err := store.LoadLogRecord(repo, run.ID, attempt, job.ID)
-		if err != nil && opt.Logf != nil {
-			opt.Logf("cache read failed for %s: %v", job.Name, err)
+	// The record is loaded even when refreshing: it carries the body validator
+	// that lets an unchanged log cost a 304 instead of a full transfer.
+	rec, haveRec, recErr := store.LoadLogRecord(repo, run.ID, attempt, job.ID)
+	if recErr != nil && opt.Logf != nil {
+		opt.Logf("cache read failed for %s: %v", textsafe.OneLine(job.Name), recErr)
+	}
+	bodyCached := false
+	if recErr == nil && haveRec {
+		if _, statErr := os.Stat(logPath); statErr == nil {
+			bodyCached = true
 		}
-		// Only a complete retrieval is a cache hit. Anything else (partial,
-		// missing, failed, or a future/unknown state) is fetched again.
-		if err == nil && ok && State(rec.State) == Complete {
-			if _, statErr := os.Stat(store.LogPath(repo, run.ID, attempt, job.ID)); statErr == nil {
-				jr.State = Complete
-				jr.Reason = rec.Reason
-				jr.Bytes = rec.Bytes
-				jr.Lines = rec.Lines
-				jr.FromCache = true
-				jr.FromArchive = rec.FromArchive
-				jr.Empty = rec.Bytes == 0
-				jr.RetrievedAt = rec.RetrievedAt
-				jr.Path = store.LogPath(repo, run.ID, attempt, job.ID)
-				return jr
-			}
-		}
+	}
+	// fromRecord reports what the cache already knows, for a hit or a 304.
+	fromRecord := func(state State) JobResult {
+		jr.State = state
+		jr.Reason = rec.Reason
+		jr.Bytes = rec.Bytes
+		jr.Lines = rec.Lines
+		jr.FromCache = true
+		jr.FromArchive = rec.FromArchive
+		jr.Empty = rec.Bytes == 0
+		jr.RetrievedAt = rec.RetrievedAt
+		jr.Path = logPath
+		return jr
+	}
+	// Only a complete retrieval is a cache hit. Anything else (partial, missing,
+	// failed, or a future/unknown state) is fetched again.
+	if !opt.Refresh && bodyCached && State(rec.State) == Complete {
+		return fromRecord(Complete)
 	}
 
 	if opt.Logf != nil {
-		opt.Logf("retrieving log for %s", job.Name)
+		opt.Logf("retrieving log for %s", textsafe.OneLine(job.Name))
 	}
-	body, err := c.DownloadJobLog(ctx, repo, job.ID)
+	validator := ""
+	if bodyCached && rec.BodyETag != "" {
+		validator = rec.BodyETag
+	}
+	body, bodyETag, notModified, err := c.DownloadJobLogConditional(ctx, repo, job.ID, validator)
+	if notModified {
+		return fromRecord(State(rec.State))
+	}
 	if err != nil {
 		var ge *github.Error
 		if errors.As(err, &ge) && ge.Kind == github.KindNotFound {
@@ -207,57 +213,26 @@ func fetchOne(ctx context.Context, c *github.Client, store *cache.Store, repo gi
 	}
 	defer body.Close()
 
-	tmpDir := filepath.Join(store.Root, "tmp")
-	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+	logDir := store.LogDir(repo, run.ID, attempt)
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
 		jr.State = Failed
-		jr.Reason = "cannot create download directory: " + err.Error()
+		jr.Reason = "cannot create log directory: " + err.Error()
 		return jr
 	}
-	download, err := os.CreateTemp(tmpDir, "download-*")
-	if err != nil {
-		jr.State = Failed
-		jr.Reason = "cannot create temporary file: " + err.Error()
-		return jr
-	}
-	downloadPath := download.Name()
-	defer os.Remove(downloadPath)
 
 	maxBytes := opt.maxLogBytes()
-	var magicN int
-	// Bound the compressed payload first; extracted size is bounded again
-	// while streaming, so a small archive cannot expand past the cap.
-	// The first bytes decide whether the payload is a ZIP archive, so they are
-	// kept while streaming rather than re-read from the temporary file later.
-	var magic [zipMagicLen]byte
-	head := &magicCapturingWriter{w: download, head: magic[:], n: &magicN}
-	buf := fsutil.GetBuffer()
-	written, copyErr := io.CopyBuffer(head, io.LimitReader(body, maxBytes+1), buf)
-	fsutil.PutBuffer(buf)
-	closeErr := download.Close()
-	if copyErr != nil {
+	staged, stats, fromArchive, err := stageLog(body, store.Root, logDir, opt.limits(), maxBytes)
+	if staged != "" {
+		// Until the record exists and the file is renamed into place, a staged
+		// body is nobody's data: drop it on every path that does not commit.
+		defer os.Remove(staged)
+	}
+	if err != nil {
 		jr.State = Failed
-		jr.Reason = "download interrupted: " + copyErr.Error()
+		jr.Reason = err.Error()
 		if ctx.Err() != nil {
 			jr.Reason = "cancelled while downloading"
 		}
-		return jr
-	}
-	if closeErr != nil {
-		jr.State = Failed
-		jr.Reason = "download failed: " + closeErr.Error()
-		return jr
-	}
-	if written > maxBytes {
-		jr.State = Failed
-		jr.Reason = fmt.Sprintf("log exceeds the %d byte limit; raise it or retrieve the job directly", maxBytes)
-		return jr
-	}
-
-	isZip := isZipMagic(magic[:], magicN)
-	stats, fromArchive, streamErr := streamToCache(downloadPath, isZip, store, repo, run, attempt, job, opt.limits(), maxBytes)
-	if streamErr != nil {
-		jr.State = Failed
-		jr.Reason = streamErr.Error()
 		return jr
 	}
 	if stats.limited {
@@ -278,7 +253,7 @@ func fetchOne(ctx context.Context, c *github.Client, store *cache.Store, repo gi
 	jr.RetrievedAt = time.Now().UTC()
 	jr.Path = store.LogPath(repo, run.ID, attempt, job.ID)
 
-	rec := cache.LogRecord{
+	rec = cache.LogRecord{
 		JobID:       job.ID,
 		JobName:     job.Name,
 		State:       string(jr.State),
@@ -287,9 +262,30 @@ func fetchOne(ctx context.Context, c *github.Client, store *cache.Store, repo gi
 		Lines:       jr.Lines,
 		RetrievedAt: jr.RetrievedAt,
 		FromArchive: jr.FromArchive,
+		BodyETag:    bodyETag,
 	}
-	if err := store.SaveLogRecord(repo, run.ID, attempt, rec); err != nil && opt.Logf != nil {
-		opt.Logf("could not cache record for %s: %v", job.Name, err)
+	// The record is written first and the body renamed into place second. That
+	// order makes the intermediate state "record without body", which cache
+	// reads already treat as a miss, instead of "body without record", which a
+	// concurrent prune is entitled to reap.
+	if err := store.SaveLogRecord(repo, run.ID, attempt, rec); err != nil {
+		jr.State = Failed
+		jr.Reason = "cannot record retrieved log: " + err.Error()
+		jr.Path = ""
+		return jr
+	}
+	if err := os.Rename(staged, jr.Path); err != nil {
+		// Leaving the record claiming success would show up next run as a hit
+		// whose body is gone; record the failure instead.
+		rec.State = string(Failed)
+		rec.Reason = "cannot commit log: " + err.Error()
+		if saveErr := store.SaveLogRecord(repo, run.ID, attempt, rec); saveErr != nil && opt.Logf != nil {
+			opt.Logf("could not mark %s as failed: %v", textsafe.OneLine(job.Name), saveErr)
+		}
+		jr.State = Failed
+		jr.Reason = rec.Reason
+		jr.Path = ""
+		return jr
 	}
 	return jr
 }
@@ -315,92 +311,126 @@ func isZipMagic(head []byte, n int) bool {
 			(head[2] == 0x07 && head[3] == 0x08))
 }
 
-// magicCapturingWriter copies the first len(head) bytes it sees into head,
-// which lets the download classify itself while it streams.
-type magicCapturingWriter struct {
-	w    io.Writer
-	head []byte
-	n    *int
-}
-
-func (m *magicCapturingWriter) Write(p []byte) (int, error) {
-	if *m.n < len(m.head) {
-		copied := copy(m.head[*m.n:], p)
-		*m.n += copied
-	}
-	return m.w.Write(p)
-}
-
-// streamToCache writes the log content to its final cache path in a single
-// streaming pass, counting bytes and lines and enforcing maxBytes on the
-// extracted content rather than on the compressed payload.
+// stageLog streams the downloaded payload into a staging file inside the log
+// directory and reports what it contained. Nothing is renamed into place here:
+// the caller writes the record first, so a crash can leave a record without a
+// body (a documented miss) but never a body without a record, which a
+// concurrent prune is entitled to reap.
 //
-// isZip is decided by the caller from the download's first bytes, so the
-// common plain-log case opens the temporary file exactly once.
-func streamToCache(src string, isZip bool, store *cache.Store, repo github.Repo, run github.Run, attempt int, job github.Job, lim archive.Limits, maxBytes int64) (streamStats, bool, error) {
-	var stats streamStats
-
-	logDir := store.LogDir(repo, run.ID, attempt)
-	if err := os.MkdirAll(logDir, 0o700); err != nil {
-		return stats, false, err
+// A plain log is written exactly once — network straight to its staging file,
+// with no intermediate copy in tmp/. Only an archive needs the payload on disk,
+// because a ZIP has to be reopened to be extracted.
+func stageLog(body io.Reader, root, logDir string, lim archive.Limits, maxBytes int64) (staged string, stats streamStats, fromArchive bool, err error) {
+	br := bufio.NewReaderSize(body, 64<<10)
+	head, peekErr := br.Peek(zipMagicLen)
+	if peekErr != nil && !errors.Is(peekErr, io.EOF) && !errors.Is(peekErr, bufio.ErrBufferFull) {
+		return "", stats, false, fmt.Errorf("download interrupted: %w", peekErr)
 	}
+	// A payload shorter than the magic is trivially not an archive; isZipMagic
+	// reports false for it, so a 1-3 byte log still lands verbatim.
+	if !isZipMagic(head, len(head)) {
+		path, plainStats, plainErr := withStagedLog(logDir, maxBytes, func(w io.Writer) error {
+			buf := fsutil.GetBuffer()
+			defer fsutil.PutBuffer(buf)
+			_, copyErr := io.CopyBuffer(w, br, buf)
+			return copyErr
+		})
+		return path, plainStats, false, plainErr
+	}
+
+	payload, payloadErr := downloadToTemp(br, root, maxBytes)
+	if payloadErr != nil {
+		if errors.Is(payloadErr, errTooLarge) {
+			return "", streamStats{limited: true}, true, nil
+		}
+		return "", stats, true, payloadErr
+	}
+	defer os.Remove(payload)
+	path, archiveStats, archiveErr := withStagedLog(logDir, maxBytes, func(w io.Writer) error {
+		_, extractErr := archive.ExtractTo(w, payload, lim)
+		return extractErr
+	})
+	return path, archiveStats, true, archiveErr
+}
+
+// withStagedLog creates a staging file in logDir, lets produce fill it while the
+// extracted byte cap is enforced, and returns the file's path. On any failure
+// the partial file is removed: only a fully flushed, synced staging file is
+// worth handing back.
+func withStagedLog(logDir string, maxBytes int64, produce func(io.Writer) error) (string, streamStats, error) {
+	var stats streamStats
 	out, err := createLogFile(logDir)
 	if err != nil {
-		return stats, false, err
+		return "", stats, fmt.Errorf("cannot create temporary file: %w", err)
 	}
-	outPath := out.Name()
-	committed := false
+	path := out.Name()
+	complete := false
 	defer func() {
-		if !committed {
+		if !complete {
 			out.Close()
-			os.Remove(outPath)
+			os.Remove(path)
 		}
 	}()
 
 	bw := bufio.NewWriterSize(out, 1<<20)
 	counter := &countWriter{w: bw, max: maxBytes}
-	if isZip {
-		if _, extractErr := archive.ExtractTo(counter, src, lim); extractErr != nil {
-			if errors.Is(extractErr, errTooLarge) {
-				stats.limited = true
-				return stats, true, nil
-			}
-			return stats, true, extractErr
+	if prodErr := produce(counter); prodErr != nil {
+		if errors.Is(prodErr, errTooLarge) {
+			// The cap is a configuration outcome, not a failure to report as a
+			// transport error; the caller words it for the user.
+			return "", streamStats{limited: true}, nil
 		}
-	} else {
-		srcFile, err := os.Open(src)
-		if err != nil {
-			return stats, false, err
-		}
-		buf := fsutil.GetBuffer()
-		_, copyErr := io.CopyBuffer(counter, srcFile, buf)
-		fsutil.PutBuffer(buf)
-		srcFile.Close()
-		if copyErr != nil {
-			if errors.Is(copyErr, errTooLarge) {
-				stats.limited = true
-				return stats, false, nil
-			}
-			return stats, false, copyErr
-		}
+		return "", stats, prodErr
 	}
 	if err := bw.Flush(); err != nil {
-		return stats, isZip, err
+		return "", stats, fmt.Errorf("cannot write log: %w", err)
 	}
+	// Syncing is what makes the rename promise durable: a rename onto a
+	// half-written file would leave a truncated log that looks complete.
 	if err := out.Sync(); err != nil {
-		return stats, isZip, err
+		return "", stats, fmt.Errorf("cannot flush log to disk: %w", err)
 	}
 	if err := out.Close(); err != nil {
-		return stats, isZip, err
+		return "", stats, fmt.Errorf("cannot close log: %w", err)
 	}
-	if err := os.Rename(outPath, store.LogPath(repo, run.ID, attempt, job.ID)); err != nil {
-		return stats, isZip, err
-	}
-	committed = true
-
+	complete = true
 	stats.bytes = counter.bytes
 	stats.lines = counter.lineCount()
-	return stats, isZip, nil
+	return path, stats, nil
+}
+
+// downloadToTemp buffers the compressed archive payload in tmp/. It is the only
+// path that still needs a temporary copy, because a ZIP must be reopenable; the
+// extracted content — not the payload — is what gets staged for the cache.
+func downloadToTemp(src io.Reader, root string, maxBytes int64) (string, error) {
+	tmpDir := filepath.Join(root, "tmp")
+	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+		return "", fmt.Errorf("cannot create download directory: %w", err)
+	}
+	f, err := os.CreateTemp(tmpDir, "download-*")
+	if err != nil {
+		return "", fmt.Errorf("cannot create temporary file: %w", err)
+	}
+	path := f.Name()
+	buf := fsutil.GetBuffer()
+	// Bound the compressed payload first; the extracted size is bounded again
+	// while streaming, so a small archive cannot expand past the cap.
+	written, copyErr := io.CopyBuffer(f, io.LimitReader(src, maxBytes+1), buf)
+	fsutil.PutBuffer(buf)
+	closeErr := f.Close()
+	if copyErr != nil {
+		os.Remove(path)
+		return "", fmt.Errorf("download interrupted: %w", copyErr)
+	}
+	if closeErr != nil {
+		os.Remove(path)
+		return "", fmt.Errorf("download failed: %w", closeErr)
+	}
+	if written > maxBytes {
+		os.Remove(path)
+		return "", errTooLarge
+	}
+	return path, nil
 }
 
 // createLogFile makes the temporary file the log is streamed into. It is a

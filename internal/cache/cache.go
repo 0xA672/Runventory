@@ -11,7 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,7 +27,12 @@ import (
 // v2: path components are case-folded and charset-filtered.
 // v3: components keep unicode letters/digits and gain a digest suffix when the
 // sanitized form is lossy or longer than maxComponentBytes.
-const Version = "v3"
+// v4: the digest suffix widened from 32 to 64 bits. The mapping is documented
+// as injective, and 8 hex chars makes a collision likely on a large shared
+// cache: two repositories sharing one directory would silently serve each
+// other's runs and logs, the exact cross-contamination this layout prevents.
+// Widening changes the path, so old entries become unreachable and age out.
+const Version = "v4"
 
 // Store is a local cache rooted at a directory.
 type Store struct {
@@ -57,6 +62,10 @@ func New(root string) *Store { return &Store{Root: root} }
 // call resolves two components, and the lossy branch costs a SHA-256 each time,
 // while the inputs are a small and stable set (an owner and a repository name).
 // The map therefore stays tiny, and a hit is a single map load.
+//
+// It is process-global and never evicted, which is right for a CLI whose inputs
+// are a handful of repository names. A long-lived process that embedded this
+// package and resolved unbounded, user-supplied names would need it bounded.
 var sanitizeCache sync.Map // string -> string
 
 func sanitize(part string) string {
@@ -109,7 +118,11 @@ const (
 	// maxComponentBytes keeps a single path component well under NAME_MAX (255)
 	// and leaves room for the hash suffix and the cache path above it.
 	maxComponentBytes = 64
-	hashHexLen        = 8
+	// hashHexLen is 64 bits. The digest stands in for the original name when
+	// the sanitized form is lossy, so distinct names must not collide: at 32
+	// bits a shared CI cache with a few tens of thousands of runs starts
+	// aliasing repositories. 47 bytes of name budget remain after "-"+digest.
+	hashHexLen = 16
 )
 
 // shortHash returns a short, stable hex digest of part.
@@ -282,6 +295,11 @@ type LogRecord struct {
 	Lines       int       `json:"lines"`
 	RetrievedAt time.Time `json:"retrieved_at"`
 	FromArchive bool      `json:"from_archive"`
+	// BodyETag is the response validator for the stored body. A finished job's
+	// log never changes, and a running one changes rarely, so a re-check can
+	// answer 304 instead of transferring the archive again. Empty when the
+	// server offered none, in which case retrieval simply re-downloads.
+	BodyETag string `json:"body_etag,omitempty"`
 }
 
 // LogDir is the directory holding cached job logs and records.
@@ -428,6 +446,12 @@ type RunIndexEntry struct {
 // cacheIndex is written after every prune. Sizes may be stale when a log was
 // added later; that can only make eviction too conservative, never too
 // aggressive, because a stale size is never larger than the real one.
+//
+// That holds for anything the cache itself writes. A file deleted from under the
+// cache makes the recorded size larger than the real one, so a stale entry can
+// also make total-size eviction slightly more eager — still bounded by one run's
+// worth of over-count, and never able to evict a run that is not already the
+// oldest candidate.
 type cacheIndex struct {
 	Version string          `json:"version"`
 	BuiltAt time.Time       `json:"built_at"`
@@ -485,7 +509,7 @@ func (s *Store) Prune(opt PruneOptions) (PruneResult, error) {
 	res.Skipped += scan.skipped
 
 	// Oldest first: age eviction is exact, size eviction takes from the tail.
-	sort.Slice(runs, func(i, j int) bool { return runs[i].at.Before(runs[j].at) })
+	slices.SortFunc(runs, func(a, b runMeta) int { return a.at.Compare(b.at) })
 	var total int64
 	for _, r := range runs {
 		total += r.size
@@ -493,7 +517,11 @@ func (s *Store) Prune(opt PruneOptions) (PruneResult, error) {
 	now := time.Now()
 	kept := make([]runMeta, 0, len(runs))
 	for _, r := range runs {
-		tooOld := opt.MaxAge > 0 && !r.at.IsZero() && now.Sub(r.at) > opt.MaxAge
+		// A run with no dated file (empty, or metadata lost) reports a zero
+		// time. Treating that as "never old" would let such husks escape
+		// --max-age forever; it is safe to evict them by age because they hold
+		// nothing a newer run could still need.
+		tooOld := opt.MaxAge > 0 && (r.at.IsZero() || now.Sub(r.at) > opt.MaxAge)
 		tooBig := opt.MaxBytes > 0 && total > opt.MaxBytes
 		if !tooOld && !tooBig {
 			kept = append(kept, r)
@@ -531,6 +559,13 @@ func (s *Store) scanRuns(runsDir string, owners []os.DirEntry) ([]runMeta, prune
 			runs := make([]runMeta, 0, len(idx.Runs))
 			for _, e := range idx.Runs {
 				if !fsutil.Exists(e.Path) {
+					continue
+				}
+				// The index is user-writable; eviction already refuses paths
+				// outside the cache, and the destructive orphan sweep must
+				// honour the same boundary rather than trust the snapshot.
+				if !fsutil.IsWithin(e.Path, runsDir) {
+					scan.skipped++
 					continue
 				}
 				orphans, orphanBytes, err := sweepOrphanBodies(e.Path)
@@ -700,8 +735,17 @@ func sweepOrphanBodies(runDir string) (files int, bytes int64, err error) {
 		if fsutil.Exists(filepath.Join(jobsDir, record)) {
 			continue
 		}
+		// Retrieval renames the body into place and only then writes the
+		// record, so a body with no record can be a live download caught
+		// between the two steps. The same fresh-mtime guard the .log- staging
+		// sweep uses keeps that body safe; a settled orphan is older than the
+		// retention window and is still reaped.
+		info, infoErr := entry.Info()
+		if infoErr != nil || time.Since(info.ModTime()) < downloadTempRetention {
+			continue
+		}
 		var size int64
-		if info, infoErr := entry.Info(); infoErr == nil {
+		if infoErr == nil {
 			size = info.Size()
 		}
 		if rmErr := os.Remove(filepath.Join(jobsDir, name)); rmErr != nil {
@@ -745,6 +789,15 @@ func scanRun(runDir string) (runMeta, error) {
 	})
 	if err != nil {
 		return meta, err
+	}
+	// A run directory with no files (metadata lost, or a run whose writes never
+	// completed) has no dated file to fall back on. Its own mtime is the only
+	// honest age available, and it keeps a directory created moments ago from
+	// being classified as the oldest thing in the cache.
+	if meta.at.IsZero() {
+		if info, statErr := os.Stat(runDir); statErr == nil {
+			meta.at = info.ModTime()
+		}
 	}
 	// CachedAt dates the metadata, but retrieval writes logs after the metadata
 	// was cached, so it can be older than the newest byte on disk. Taking the

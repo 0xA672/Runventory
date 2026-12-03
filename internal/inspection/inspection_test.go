@@ -314,6 +314,45 @@ func TestStreamFilterMatchesFilter(t *testing.T) {
 	}
 }
 
+// A chunk boundary is only legal at the start of a line, and each chunk must
+// know the global number of its first line, or the merged output would renumber
+// matches.
+func TestSplitChunksAlignsToLineStarts(t *testing.T) {
+	var b strings.Builder
+	for i := 1; i <= 200; i++ {
+		fmt.Fprintf(&b, "line %d with some width\n", i)
+	}
+	data := []byte(b.String())
+	for _, parts := range []int{1, 2, 3, 7, 32, 500} {
+		chunks, err := SplitChunks(bytes.NewReader(data), int64(len(data)), parts)
+		if err != nil {
+			t.Fatalf("%d parts: %v", parts, err)
+		}
+		if len(chunks) == 0 || len(chunks) > parts {
+			t.Fatalf("%d parts: got %d chunks", parts, len(chunks))
+		}
+		if chunks[0].Offset != 0 || chunks[0].FirstLine != 1 {
+			t.Fatalf("%d parts: first chunk = %#v", parts, chunks[0])
+		}
+		for i, c := range chunks {
+			if c.Offset > 0 && data[c.Offset-1] != '\n' {
+				t.Fatalf("%d parts: chunk %d starts mid-line at %d", parts, i, c.Offset)
+			}
+			wantLine := bytes.Count(data[:c.Offset], []byte{'\n'}) + 1
+			if c.FirstLine != wantLine {
+				t.Fatalf("%d parts: chunk %d first line = %d, want %d", parts, i, c.FirstLine, wantLine)
+			}
+			if i+1 < len(chunks) {
+				if c.Offset+c.Length != chunks[i+1].Offset {
+					t.Fatalf("%d parts: gap or overlap at chunk %d", parts, i)
+				}
+			} else if c.Offset+c.Length != int64(len(data)) {
+				t.Fatalf("%d parts: last chunk ends at %d, want %d", parts, c.Offset+c.Length, len(data))
+			}
+		}
+	}
+}
+
 // An over-long line must be matched on a bounded prefix and reported, not
 // buffered whole and not skipped.
 func TestStreamFilterTruncatesLongLines(t *testing.T) {
@@ -363,6 +402,57 @@ func TestStreamErrorsMatchesExtractErrors(t *testing.T) {
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("max %d:\nstream = %#v\nmemory = %#v", max, got, want)
 		}
+	}
+}
+
+// Findings are stored with strings.TrimSpace, so the duplicate collapse must
+// trim the same Unicode whitespace. A line terminator the byte form does not
+// recognise would leave two identical findings side by side.
+func TestStreamErrorsCollapsesDuplicatesAcrossUnicodeWhitespace(t *testing.T) {
+	for _, space := range []string{"\u00a0", "\u2028", "\u3000"} {
+		content := []byte("error: boom" + space + "\nerror: boom" + space + "\n")
+		got, err := StreamErrors(bytes.NewReader(content), 0, DefaultMaxLineBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 {
+			t.Fatalf("%q-terminated duplicates: %d findings, want 1 (%#v)", space, len(got), got)
+		}
+		if want := "error: boom"; got[0].Text != want {
+			t.Fatalf("finding text = %q, want %q", got[0].Text, want)
+		}
+	}
+}
+
+// An empty but non-nil Literal used to satisfy the "is a literal set" check and
+// make bytes.Contains match every line. FilterOptions is exported, so it must
+// fall through to Pattern instead of silently dumping the whole log.
+func TestEmptyLiteralFallsBackToPattern(t *testing.T) {
+	re := regexp.MustCompile("boom")
+	for name, opt := range map[string]FilterOptions{
+		"raw":       {Pattern: re, Literal: []byte("")},
+		"prefilter": FilterOptions{Pattern: re, Literal: []byte("")}.withPrefilter(),
+	} {
+		if opt.matchBytes([]byte("quiet")) {
+			t.Fatalf("%s: empty Literal matched an unrelated line", name)
+		}
+		if !opt.matchBytes([]byte("boom")) {
+			t.Fatalf("%s: empty Literal suppressed the real pattern", name)
+		}
+	}
+}
+
+// withPrefilter must be idempotent: the CLI derives it once per command and
+// reuses the value for every log, so a second call must not rebuild (or lose)
+// the compiled matchers.
+func TestWithPrefilterIsIdempotent(t *testing.T) {
+	once := FilterOptions{Pattern: regexp.MustCompile("err|fail")}.withPrefilter()
+	twice := once.withPrefilter()
+	if once.literalSet == nil {
+		t.Fatal("no automaton built for a plain literal alternation")
+	}
+	if twice.literalSet != once.literalSet || len(twice.literals) != len(once.literals) {
+		t.Fatal("withPrefilter rebuilt or dropped the derived matchers")
 	}
 }
 

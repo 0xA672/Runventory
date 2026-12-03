@@ -452,13 +452,65 @@ func TestPruneEvictsOldestToReachMaxBytes(t *testing.T) {
 	}
 }
 
+// A run directory with no dated file used to be dated "never" and was immune to
+// --max-age, so empty husks accumulated forever. Age now falls back to the
+// directory's own mtime, which also keeps a directory created moments ago from
+// looking like the oldest thing in the cache.
+func TestPruneAgeCoversRunDirsWithNoFiles(t *testing.T) {
+	store := New(t.TempDir())
+	repo := testRepo()
+	oldDir := store.RunDir(repo, 1, 1)
+	if err := os.MkdirAll(filepath.Join(oldDir, "jobs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	// The parent's mtime must be set last: creating jobs/ bumps it.
+	if err := os.Chtimes(filepath.Join(oldDir, "jobs"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(oldDir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	freshDir := store.RunDir(repo, 2, 1)
+	if err := os.MkdirAll(filepath.Join(freshDir, "jobs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := store.Prune(PruneOptions{MaxAge: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Runs != 1 {
+		t.Fatalf("removed %d runs, want 1", res.Runs)
+	}
+	if _, err := os.Stat(oldDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("undated old run survived: %v", err)
+	}
+	if _, err := os.Stat(freshDir); err != nil {
+		t.Fatalf("fresh empty run was evicted: %v", err)
+	}
+}
+
 func TestPruneSweepsOrphanBodiesOnly(t *testing.T) {
 	store := New(t.TempDir())
 	repo := testRepo()
 	dir := seedRun(t, store, repo, 1, time.Now(), 32)
 	jobsDir := filepath.Join(dir, "jobs")
-	// A body with no record is a crash artifact.
-	if err := os.WriteFile(filepath.Join(jobsDir, "2.log"), []byte("orphan"), 0o600); err != nil {
+	// A body with no record is a crash artifact, but retrieval renames the body
+	// into place before writing its record, so only a body older than the
+	// retention window is safe to reap.
+	orphan := filepath.Join(jobsDir, "2.log")
+	if err := os.WriteFile(orphan, []byte("orphan"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * downloadTempRetention)
+	if err := os.Chtimes(orphan, old, old); err != nil {
+		t.Fatal(err)
+	}
+	// A body written moments ago with no record yet may be a download that has
+	// not reached SaveLogRecord: pruning it would delete a log retrieval is
+	// about to report as committed.
+	if err := os.WriteFile(filepath.Join(jobsDir, "4.log"), []byte("in-flight"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// A record with no body is a documented state: the log was never retrieved.
@@ -473,8 +525,11 @@ func TestPruneSweepsOrphanBodiesOnly(t *testing.T) {
 	if res.Orphans != 1 {
 		t.Fatalf("orphans = %d, want 1", res.Orphans)
 	}
-	if _, err := os.Stat(filepath.Join(jobsDir, "2.log")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(orphan); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("orphan body survived: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(jobsDir, "4.log")); err != nil {
+		t.Fatalf("in-flight body was reaped: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(jobsDir, "1.log")); err != nil {
 		t.Fatalf("a recorded body was removed: %v", err)

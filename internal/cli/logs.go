@@ -17,6 +17,7 @@ import (
 	"github.com/0xA672/rnv/internal/fsutil"
 	"github.com/0xA672/rnv/internal/github"
 	"github.com/0xA672/rnv/internal/inspection"
+	"github.com/0xA672/rnv/internal/parallel"
 	"github.com/0xA672/rnv/internal/report"
 	"github.com/0xA672/rnv/internal/retrieval"
 )
@@ -83,6 +84,20 @@ func (a *App) printRawLogs(opt Options, results []retrieval.JobResult) {
 	}
 }
 
+// matchOptions derives the grep matchers once per command. Every job's scan
+// reuses this value, so the prefilter and the literal automaton (up to a few
+// megabytes for a wide alternation) are not rebuilt per job.
+func matchOptions(opt Options) inspection.FilterOptions {
+	return inspection.FilterOptions{
+		Pattern: opt.GrepRe,
+		Literal: opt.GrepLiteral,
+		Context: opt.ContextLines,
+		// No match past the line limit can be printed: each costs at least one
+		// rendered line, and context only pushes output further past it.
+		MaxMatches: opt.Limit,
+	}.Prepared()
+}
+
 // printMatchLogs renders matches per job. A --limit bounds each job's output, so
 // jobs can be scanned concurrently and buffered until their turn. Without a
 // limit one job's output can be as large as its log, so jobs are still scanned
@@ -91,12 +106,13 @@ func (a *App) printRawLogs(opt Options, results []retrieval.JobResult) {
 // bounded by the pipe size.
 func (a *App) printMatchLogs(opt Options, results []retrieval.JobResult) {
 	multiple := len(results) > 1
+	fopt := matchOptions(opt)
 	if multiple {
 		if opt.Limit > 0 {
-			a.printMatchLogsParallel(opt, results)
+			a.printMatchLogsParallel(fopt, opt, results)
 			return
 		}
-		a.printMatchLogsStreaming(opt, results)
+		a.printMatchLogsStreaming(fopt, opt, results)
 		return
 	}
 	for _, res := range results {
@@ -104,7 +120,7 @@ func (a *App) printMatchLogs(opt Options, results []retrieval.JobResult) {
 			a.errorf("rnv: %s: log %s — %s", report.OneLine(res.Job.Name), res.State, res.Reason)
 			continue
 		}
-		notes, writeErr := a.writeMatchesTo(opt, res, a.Stdout)
+		notes, writeErr := a.writeMatchesForJob(fopt, opt, res, a.Stdout)
 		for _, note := range notes {
 			a.errorf("%s", note)
 		}
@@ -114,24 +130,16 @@ func (a *App) printMatchLogs(opt Options, results []retrieval.JobResult) {
 	}
 }
 
-// logWorkers bounds the number of concurrent log scanners. The floor keeps a
-// single-job invocation from serialising, the ceiling matches retrieval's
-// concurrency so a programmatic caller cannot spawn unbounded scanners.
-func logWorkers(n int) int {
-	if n <= 0 {
-		n = 4
-	}
-	if n > 8 {
-		n = 8
-	}
-	return n
-}
+// logWorkers bounds the number of concurrent log scanners with the same clamp
+// retrieval uses, so --concurrency cannot mean one thing for downloads and
+// another for the scans that follow them.
+func logWorkers(n int) int { return parallel.Workers(n) }
 
 // printMatchLogsParallel scans jobs concurrently, buffers each job's bounded
 // output, and emits the results in job order, so output stays byte-identical to
 // a serial scan while wall-clock time drops with the core count. Only used when
 // --limit keeps each buffer bounded.
-func (a *App) printMatchLogsParallel(opt Options, results []retrieval.JobResult) {
+func (a *App) printMatchLogsParallel(fopt inspection.FilterOptions, opt Options, results []retrieval.JobResult) {
 	type render struct {
 		body  string
 		notes []string
@@ -151,7 +159,7 @@ func (a *App) printMatchLogsParallel(opt Options, results []retrieval.JobResult)
 			defer func() { <-sem }()
 			var b strings.Builder
 			// A strings.Builder cannot fail, so the write error is irrelevant here.
-			out[i].notes, _ = a.writeMatchesTo(opt, res, &b)
+			out[i].notes, _ = a.writeMatchesTo(fopt, opt, res, &b)
 			out[i].body = b.String()
 		}(i, res)
 	}
@@ -177,7 +185,7 @@ func (a *App) printMatchLogsParallel(opt Options, results []retrieval.JobResult)
 // order. Each worker renders into its own pipe, so a job that is not yet due
 // blocks on a full pipe instead of buffering its whole output; memory is
 // bounded by workers x pipe size rather than by log size.
-func (a *App) printMatchLogsStreaming(opt Options, results []retrieval.JobResult) {
+func (a *App) printMatchLogsStreaming(fopt inspection.FilterOptions, opt Options, results []retrieval.JobResult) {
 	type stream struct {
 		pr    *io.PipeReader
 		pw    *io.PipeWriter
@@ -211,7 +219,7 @@ func (a *App) printMatchLogsStreaming(opt Options, results []retrieval.JobResult
 			defer func() { <-sem }()
 			s := &streams[i]
 			bw := bufio.NewWriterSize(s.pw, 64<<10)
-			notes, writeErr := a.writeMatchesTo(opt, res, bw)
+			notes, writeErr := a.writeMatchesTo(fopt, opt, res, bw)
 			if writeErr == nil {
 				writeErr = bw.Flush()
 			}
@@ -259,7 +267,7 @@ func (a *App) printMatchLogsStreaming(opt Options, results []retrieval.JobResult
 func (a *App) openLog(res retrieval.JobResult) (*os.File, bool) {
 	f, err := os.Open(res.Path)
 	if err != nil {
-		a.errorf("rnv: cannot read log for %s: %v", res.Job.Name, err)
+		a.errorf("rnv: cannot read log for %s: %v", report.OneLine(res.Job.Name), err)
 		return nil, false
 	}
 	return f, true
@@ -284,7 +292,7 @@ func (a *App) printRawLog(opt Options, res retrieval.JobResult) {
 	// An empty log is a legitimate outcome (a job that produced no output), but
 	// printing nothing at all is indistinguishable from a silent failure.
 	if info, statErr := f.Stat(); statErr == nil && info.Size() == 0 {
-		a.errorf("rnv: %s: log is empty", res.Job.Name)
+		a.errorf("rnv: %s: log is empty", report.OneLine(res.Job.Name))
 		return
 	}
 
@@ -297,7 +305,7 @@ func (a *App) printRawLog(opt Options, res retrieval.JobResult) {
 	buf := fsutil.GetBuffer()
 	defer fsutil.PutBuffer(buf)
 	if _, err := io.CopyBuffer(tail, f, buf); err != nil {
-		a.errorf("rnv: cannot read log for %s: %v", res.Job.Name, err)
+		a.errorf("rnv: cannot read log for %s: %v", report.OneLine(res.Job.Name), err)
 		return
 	}
 	if tail.N > 0 && tail.Last != '\n' {
@@ -343,11 +351,11 @@ func (a *App) printFirstLines(f *os.File, res retrieval.JobResult, limit int) {
 		return true
 	})
 	if err != nil {
-		a.errorf("rnv: cannot read log for %s: %v", res.Job.Name, err)
+		a.errorf("rnv: cannot read log for %s: %v", report.OneLine(res.Job.Name), err)
 		return
 	}
 	if writeErr {
-		a.errorf("rnv: cannot write log for %s", res.Job.Name)
+		a.errorf("rnv: cannot write log for %s", report.OneLine(res.Job.Name))
 		return
 	}
 	a.reportLongLines(res, longLines)
@@ -355,7 +363,7 @@ func (a *App) printFirstLines(f *os.File, res retrieval.JobResult, limit int) {
 		// No total is reported: counting it would require scanning the rest of
 		// the file, which is the cost --limit exists to avoid.
 		a.errorf("rnv: truncated %s: showing first %d lines (more remain); full log: %s",
-			res.Job.Name, limit, res.Path)
+			report.OneLine(res.Job.Name), limit, res.Path)
 	}
 }
 
@@ -376,8 +384,7 @@ var errWriteFailed = errors.New("write failed")
 // bounded by the context window instead of growing with the match count: an
 // unlimited grep over a huge log no longer holds its whole match list.
 // A non-nil error is a write failure; read failures are returned as notes.
-func (a *App) writeMatchesTo(opt Options, res retrieval.JobResult, w io.Writer) ([]string, error) {
-	var notes []string
+func (a *App) writeMatchesTo(fopt inspection.FilterOptions, opt Options, res retrieval.JobResult, w io.Writer) ([]string, error) {
 	f, err := os.Open(res.Path)
 	if err != nil {
 		return []string{fmt.Sprintf("rnv: cannot read log for %s: %v", report.OneLine(res.Job.Name), err)}, nil
@@ -388,14 +395,7 @@ func (a *App) writeMatchesTo(opt Options, res retrieval.JobResult, w io.Writer) 
 	printed := 0
 	truncated := false
 	first := true
-	stats, err := inspection.StreamFilterFn(f, inspection.FilterOptions{
-		Pattern: opt.GrepRe,
-		Literal: opt.GrepLiteral,
-		Context: opt.ContextLines,
-		// No match past the line limit can be printed: each costs at least one
-		// rendered line, and context only pushes output further past it.
-		MaxMatches: opt.Limit,
-	}, inspection.DefaultMaxLineBytes, func(m inspection.Match) error {
+	stats, err := inspection.StreamFilterFn(f, fopt, inspection.DefaultMaxLineBytes, func(m inspection.Match) error {
 		if opt.Limit > 0 && printed >= opt.Limit {
 			truncated = true
 			return errStopRendering
@@ -424,6 +424,14 @@ func (a *App) writeMatchesTo(opt Options, res retrieval.JobResult, w io.Writer) 
 	default:
 		return []string{fmt.Sprintf("rnv: cannot read log for %s: %v", job, err)}, nil
 	}
+	return matchNotes(opt, res, job, stats, printed, truncated), writeErr
+}
+
+// matchNotes builds the stderr notes for one job's matches. Both the serial and
+// the chunked path report through it, so the two cannot drift apart in wording
+// or in what they are willing to claim.
+func matchNotes(opt Options, res retrieval.JobResult, job string, stats inspection.FilterStats, printed int, truncated bool) []string {
+	var notes []string
 	if stats.TruncatedLines > 0 {
 		notes = append(notes, fmt.Sprintf(
 			"rnv: %s: %d line(s) longer than %d bytes were evaluated on a prefix only; matches past the prefix are not found",
@@ -431,22 +439,194 @@ func (a *App) writeMatchesTo(opt Options, res retrieval.JobResult, w io.Writer) 
 	}
 	if stats.MatchCount == 0 {
 		notes = append(notes, fmt.Sprintf("rnv: no matches for %q in %s", opt.Grep, job))
-		return notes, writeErr
+		return notes
 	}
 	// CapApplied means matches were dropped from the result set above; the
 	// render loop otherwise only notices truncation when one more match fits.
+	//
+	// The scan stops at the cap, so how many matches the log actually holds is
+	// unknown: printing stats.MatchCount here would present the matches seen up
+	// to the stop as a total, which is exactly the claim this file refuses to
+	// make elsewhere.
 	if truncated || stats.CapApplied {
 		notes = append(notes, fmt.Sprintf(
-			"rnv: truncated %s: stopped after %d lines (%d matches); full log: %s",
-			job, printed, stats.MatchCount, res.Path))
+			"rnv: truncated %s: stopped after %d lines; more may remain; full log: %s",
+			job, printed, res.Path))
 	}
-	return notes, writeErr
+	return notes
+}
+
+// chunkedGrepMinBytes is the file size from which one log's scan is split across
+// workers. Below it the fan-out and the ordered merge cost more than the scan.
+var chunkedGrepMinBytes int64 = 8 << 20
+
+// writeMatchesForJob renders one job's matches, splitting a large context-free
+// scan across workers.
+//
+// A chunked scan is only equivalent to a serial one when every match is decided
+// by its own line. Context needs the neighbouring lines, so a boundary would
+// have to stitch them; and --limit stops the serial scan at the cap anyway, so
+// there is nothing left to parallelise.
+func (a *App) writeMatchesForJob(fopt inspection.FilterOptions, opt Options, res retrieval.JobResult, w io.Writer) ([]string, error) {
+	workers := logWorkers(opt.Concurrency)
+	if opt.ContextLines == 0 && opt.Limit == 0 && workers > 1 {
+		if info, err := os.Stat(res.Path); err == nil && info.Size() >= chunkedGrepMinBytes {
+			return a.writeMatchesChunked(fopt, opt, res, w, info.Size(), workers)
+		}
+	}
+	return a.writeMatchesTo(fopt, opt, res, w)
+}
+
+// writeMatchesChunked scans one log in parallel sections and emits them in order.
+// Each worker renders into its own bounded pipe, so a match-dense section blocks
+// its writer instead of buffering the whole log, while a sparse one — the case
+// this exists for — runs to completion and waits to be drained.
+func (a *App) writeMatchesChunked(fopt inspection.FilterOptions, opt Options, res retrieval.JobResult, w io.Writer, size int64, workers int) ([]string, error) {
+	job := report.OneLine(res.Job.Name)
+	f, err := os.Open(res.Path)
+	if err != nil {
+		return []string{fmt.Sprintf("rnv: cannot read log for %s: %v", job, err)}, nil
+	}
+	chunks, splitErr := inspection.SplitChunks(f, size, workers)
+	f.Close()
+	if splitErr != nil || len(chunks) < 2 {
+		// A file that cannot be split is scanned serially; losing the whole log
+		// to a failed split would be a worse answer than a slower scan.
+		return a.writeMatchesTo(fopt, opt, res, w)
+	}
+
+	type section struct {
+		pr    *io.PipeReader
+		pw    *io.PipeWriter
+		done  chan struct{}
+		stats inspection.FilterStats
+		err   error
+	}
+	sections := make([]section, len(chunks))
+	stop := make(chan struct{})
+	var stopOnce sync.Once
+	var wg sync.WaitGroup
+	for i := range chunks {
+		pr, pw := io.Pipe()
+		sections[i] = section{pr: pr, pw: pw, done: make(chan struct{})}
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			s := &sections[i]
+			s.stats, s.err = scanChunk(res.Path, chunks[i], fopt, job, s.pw, stop)
+			if errors.Is(s.err, errStopRendering) {
+				s.err = nil
+			}
+			s.pw.CloseWithError(s.err)
+			close(s.done)
+		}(i)
+	}
+
+	var (
+		total    inspection.FilterStats
+		printed  int
+		firstOut = true
+		head     = make([]byte, 1)
+		writeErr error
+	)
+	halt := func(err error) {
+		if writeErr == nil {
+			writeErr = err
+		}
+		stopOnce.Do(func() { close(stop) })
+		for j := range sections {
+			sections[j].pr.CloseWithError(err)
+		}
+	}
+	for i := range sections {
+		s := &sections[i]
+		n, readErr := io.ReadFull(s.pr, head)
+		if n == 1 && writeErr == nil {
+			// A section that produced nothing must not introduce a separator, and
+			// the first block of the log must not be led by one.
+			if !firstOut {
+				if _, err := w.Write(stdoutNewline); err != nil {
+					halt(err)
+				}
+			}
+			if writeErr == nil {
+				firstOut = false
+				if _, err := w.Write(head[:1]); err != nil {
+					halt(err)
+				} else if _, err := io.Copy(w, s.pr); err != nil {
+					halt(err)
+				}
+			}
+		}
+		if writeErr == nil && readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			halt(readErr)
+		}
+		<-s.done
+		total.TotalLines += s.stats.TotalLines
+		total.TruncatedLines += s.stats.TruncatedLines
+		total.MatchCount += s.stats.MatchCount
+		printed += s.stats.MatchCount
+		if s.err != nil && writeErr == nil {
+			return []string{fmt.Sprintf("rnv: cannot read log for %s: %v", job, s.err)}, nil
+		}
+	}
+	wg.Wait()
+	if writeErr != nil {
+		return matchNotes(opt, res, job, total, printed, false), fmt.Errorf("%w: %v", errWriteFailed, writeErr)
+	}
+	return matchNotes(opt, res, job, total, printed, false), nil
+}
+
+// scanChunk renders the matches of one section into w. Blocks are separated
+// inside the section but never led by a separator: the drainer inserts one
+// between non-empty sections, which is what keeps the merged stream identical to
+// a serial scan down to the byte.
+func scanChunk(path string, chunk inspection.Chunk, fopt inspection.FilterOptions, job string, w io.Writer, stop <-chan struct{}) (inspection.FilterStats, error) {
+	var stats inspection.FilterStats
+	f, err := os.Open(path)
+	if err != nil {
+		return stats, err
+	}
+	defer f.Close()
+
+	bw := bufio.NewWriterSize(w, 64<<10)
+	first := true
+	stats, err = inspection.StreamFilterFn(io.NewSectionReader(f, chunk.Offset, chunk.Length), fopt,
+		inspection.DefaultMaxLineBytes, func(m inspection.Match) error {
+			select {
+			case <-stop:
+				return errStopRendering
+			default:
+			}
+			// Line numbers are local to the section; the chunk knows the global
+			// number of its first line.
+			m.Line += chunk.FirstLine - 1
+			if !first {
+				if _, err := bw.WriteString("\n"); err != nil {
+					return err
+				}
+			}
+			first = false
+			_, _, writeErr := renderMatch(bw, job, m, 0, 0)
+			return writeErr
+		})
+	if flushErr := bw.Flush(); err == nil {
+		err = flushErr
+	}
+	return stats, err
 }
 
 // renderMatch writes one match and its context, trimming the block to fit the
 // remaining line budget. It returns the new printed count, whether the block was
 // trimmed, and any write error.
 func renderMatch(w io.Writer, job string, m inspection.Match, limit, printed int) (int, bool, error) {
+	// The caller never enters with the budget exhausted (the emit callback stops
+	// at opt.Limit first), but the clamping below computes remaining-1 and would
+	// slice with a negative bound if it did. Stating the invariant here keeps a
+	// refactor of that check from reintroducing a panic two frames away.
+	if limit > 0 && printed >= limit {
+		return printed, true, nil
+	}
 	before, after := len(m.Before), len(m.After)
 	truncated := false
 	if limit > 0 {

@@ -247,6 +247,7 @@ var commandOnlyFlags = []struct {
 	name    string
 	applies []string
 }{
+	{"job", []string{"logs", "export", "job"}},
 	{"grep", []string{"logs"}},
 	{"context", []string{"logs"}},
 	{"limit", []string{"logs"}},

@@ -10,6 +10,7 @@ import (
 	"regexp/syntax"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -67,6 +68,9 @@ type FilterOptions struct {
 	// size cap, one linear scan replaces one bytes.Contains pass per literal;
 	// nil means the loop over literals is used instead.
 	literalSet *automaton
+	// derived records that withPrefilter has already run, which makes it
+	// idempotent: the compiled automaton is not rebuilt per scan.
+	derived bool
 }
 
 // maxAlternationLiterals bounds the extracted set. Each branch costs one byte
@@ -83,6 +87,20 @@ const maxAutomatonNeedleBytes = 4 << 10
 // withPrefilter derives the cheap matchers once per search rather than once per
 // line.
 func (opt FilterOptions) withPrefilter() FilterOptions {
+	// Idempotent: an already-derived value is returned unchanged, so a caller
+	// can derive once per command and reuse it across every log it scans
+	// instead of rebuilding the automaton per job.
+	if opt.derived {
+		return opt
+	}
+	opt.derived = true
+	if len(opt.Literal) == 0 {
+		// An empty Literal is not a pattern: bytes.Contains(line, []) is true
+		// for every line, so treating it as "match everything" would turn a
+		// caller's mistake into a silent full dump. FilterOptions is exported,
+		// so this is normalized here as well as checked at the match sites.
+		opt.Literal = nil
+	}
 	if opt.Literal != nil {
 		// The decoded path needs a string form of a plain literal too. It is
 		// derived here so matchText never converts per line.
@@ -110,6 +128,13 @@ func (opt FilterOptions) withPrefilter() FilterOptions {
 	}
 	return opt
 }
+
+// Prepared returns a copy with the cheap matchers derived. It is idempotent, so
+// a caller that scans many logs can build the prefilter and automaton once and
+// pass the same value to every scan instead of paying for a rebuild per log.
+// The zero value is also valid: every scan derives on demand when it was not
+// prepared here.
+func (opt FilterOptions) Prepared() FilterOptions { return opt.withPrefilter() }
 
 // alternationLiterals returns the literal branches of a pattern that is exactly
 // `a|b|c`, or nil when the pattern is anything else.
@@ -157,7 +182,7 @@ func literalPrefix(re *regexp.Regexp) []byte {
 // Pattern nor Literal set every line matches.
 func (opt FilterOptions) matchBytes(line []byte) bool {
 	switch {
-	case opt.Literal != nil:
+	case len(opt.Literal) > 0:
 		return bytes.Contains(line, opt.Literal)
 	case opt.literalSet != nil:
 		return opt.literalSet.Match(line)
@@ -181,7 +206,7 @@ func (opt FilterOptions) matchBytes(line []byte) bool {
 // matchText is matchBytes for already-decoded lines.
 func (opt FilterOptions) matchText(text string) bool {
 	switch {
-	case opt.Literal != nil:
+	case len(opt.Literal) > 0:
 		if opt.literalStr == "" {
 			// Defensive: a caller that skipped withPrefilter still gets a correct
 			// answer, at the cost of the conversion it opted out of.
@@ -377,6 +402,13 @@ func buildAutomaton(needles [][]byte, fold bool) *automaton {
 	rows := []map[byte]uint16{{}}
 	newState := func() uint16 {
 		rows = append(rows, map[byte]uint16{})
+		// Transitions are stored as uint16, so the state count is bounded by the
+		// type rather than by either size cap. Stating it where it is enforced
+		// turns a silent wraparound into a crash at the only place that can
+		// produce it.
+		if len(rows) > 1<<16 {
+			panic("inspection: automaton exceeds the uint16 state space")
+		}
 		return uint16(len(rows) - 1)
 	}
 	final := []bool{false}
@@ -829,16 +861,47 @@ func StreamFilter(r io.Reader, opt FilterOptions, maxLine int) (FilterResult, er
 	return res, err
 }
 
-// trimEqual reports whether trimming ASCII whitespace from text yields want,
-// without allocating. Findings are stored trimmed, so this is the comparison the
-// duplicate collapse needs.
+// trimEqual reports whether trimming whitespace from text yields want, without
+// allocating. Findings are stored with strings.TrimSpace, so this comparison
+// must use the same Unicode definition: trimming only ASCII would leave a
+// U+00A0 or U+2028 terminator in place and let a consecutive duplicate through,
+// which is exactly the invariant the duplicate collapse promises.
 func trimEqual(want string, text []byte) bool {
 	start, end := 0, len(text)
-	for start < end && isSpaceByte(text[start]) {
-		start++
+	for start < end {
+		c := text[start]
+		if c < utf8.RuneSelf {
+			if !isSpaceByte(c) {
+				break
+			}
+			start++
+			continue
+		}
+		r, size := utf8.DecodeRune(text[start:end])
+		if (r == utf8.RuneError && size <= 1) || !unicode.IsSpace(r) {
+			break
+		}
+		start += size
 	}
-	for end > start && isSpaceByte(text[end-1]) {
-		end--
+	for end > start {
+		c := text[end-1]
+		if c < utf8.RuneSelf {
+			if !isSpaceByte(c) {
+				break
+			}
+			end--
+			continue
+		}
+		// Walk back to the start of the final rune before deciding.
+		from := end - 1
+		for from > start && text[from]&0xc0 == 0x80 {
+			from--
+		}
+		r, size := utf8.DecodeRune(text[from:end])
+		if (r == utf8.RuneError && size <= 1) || !unicode.IsSpace(r) {
+			break
+		}
+		end = from
 	}
 	trimmed := text[start:end]
 	if len(trimmed) != len(want) {
@@ -979,7 +1042,7 @@ func tailByScan(r io.Reader, n, maxLine int) ([]Line, error) {
 	ring.reset(n)
 	line := 0
 	for {
-		text, _, err := sc.next()
+		raw, _, err := sc.nextBytes()
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -987,7 +1050,9 @@ func tailByScan(r io.Reader, n, maxLine int) ([]Line, error) {
 			return nil, err
 		}
 		line++
-		ring.push(Line{Number: line, Text: text})
+		// pushBuf copies the scanner's borrowed slice, which is what lets the
+		// scan avoid a string per line it is only going to discard.
+		ring.pushBuf(line, raw)
 	}
 	out := ring.snapshot()
 	// Number the window 1..n, matching the backward path. Consumers treat these

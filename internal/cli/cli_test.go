@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/0xA672/rnv/internal/discovery"
 	"github.com/0xA672/rnv/internal/github"
+	"github.com/0xA672/rnv/internal/retrieval"
 )
 
 // ghServer is a fake GitHub Actions API.
@@ -497,6 +500,8 @@ func TestUsageErrors(t *testing.T) {
 		// Command-specific flags given to a command that cannot use them.
 		{"jobs", "--grep", "error"},
 		{"show", "--limit", "2"},
+		// show builds one report for the whole run, so --job would be ignored.
+		{"show", "--job", "build"},
 		{"export", "--stdout"},
 		{"export", "--no-logs"},
 		{"logs", "--out", "x"},
@@ -723,6 +728,100 @@ func TestTruncationIsReported(t *testing.T) {
 	if strings.Contains(errOut, " of ") {
 		t.Fatalf("truncation message still claims a total: %s", errOut)
 	}
+}
+
+// A grep that stops at --limit cannot know how many matches the log holds, so
+// its note must not present the matches it happened to see as a total.
+func TestGrepLimitNoteDoesNotClaimTotal(t *testing.T) {
+	e := newTestEnv(t)
+	var b strings.Builder
+	for i := 1; i <= 40; i++ {
+		fmt.Fprintf(&b, "line %d: some error: boom\n", i)
+	}
+	e.gh.logs[2] = b.String()
+	code, out, errOut := e.run("logs", "--job", "test-windows", "--grep", "error", "--limit", "2")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	if got := strings.Count(out, "test-windows:"); got != 2 {
+		t.Fatalf("printed %d match lines, want 2:\n%s", got, out)
+	}
+	if !strings.Contains(errOut, "more may remain") {
+		t.Fatalf("note does not say more may remain: %q", errOut)
+	}
+	if strings.Contains(errOut, "matches") {
+		t.Fatalf("note claims a match count it did not observe: %q", errOut)
+	}
+}
+
+// A chunked scan must be indistinguishable from a serial one: same matches, same
+// line numbers, same blank-line separators. The threshold is lowered so the same
+// log is scanned both ways.
+func TestChunkedGrepOutputMatchesSerial(t *testing.T) {
+	e := newTestEnv(t)
+	var b strings.Builder
+	for i := 1; i <= 400; i++ {
+		if i%37 == 0 {
+			fmt.Fprintf(&b, "line %d: error: boom\n", i)
+		} else {
+			fmt.Fprintf(&b, "line %d: ordinary output\n", i)
+		}
+	}
+	e.gh.logs[2] = b.String()
+
+	old := chunkedGrepMinBytes
+	defer func() { chunkedGrepMinBytes = old }()
+	chunkedGrepMinBytes = 1 << 30
+	_, serial, _ := e.run("logs", "--job", "test-windows", "--grep", "error")
+	chunkedGrepMinBytes = 0
+	_, chunked, _ := e.run("logs", "--job", "test-windows", "--grep", "error")
+	if serial != chunked {
+		t.Fatalf("chunked output differs:\n--- serial ---\n%s\n--- chunked ---\n%s", serial, chunked)
+	}
+	if got := strings.Count(serial, "error: boom"); got != 10 {
+		t.Fatalf("matched %d lines, want 10:\n%s", got, serial)
+	}
+}
+
+// The chunked path exists so one huge log can use more than one core. Both
+// sub-benchmarks scan the same bytes and render the same matches, so the ratio
+// is the fan-out's real payoff.
+func BenchmarkGrepOneHugeLog(b *testing.B) {
+	const lines = 400000
+	var buf bytes.Buffer
+	for i := 0; i < lines; i++ {
+		if i%50000 == 0 {
+			fmt.Fprintf(&buf, "step %d: error: boom\n", i)
+		} else {
+			buf.WriteString("  ordinary output line with a reasonable width\n")
+		}
+	}
+	data := buf.Bytes()
+	path := filepath.Join(b.TempDir(), "log.txt")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		b.Fatal(err)
+	}
+	opt := Options{Grep: "error: boom", GrepRe: regexp.MustCompile("error: boom")}
+	fopt := matchOptions(opt)
+	res := retrieval.JobResult{Job: github.Job{Name: "job"}, State: retrieval.Complete, Path: path}
+	var a App
+
+	b.Run("serial", func(b *testing.B) {
+		b.SetBytes(int64(len(data)))
+		for i := 0; i < b.N; i++ {
+			if _, err := a.writeMatchesTo(fopt, opt, res, io.Discard); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("chunked", func(b *testing.B) {
+		b.SetBytes(int64(len(data)))
+		for i := 0; i < b.N; i++ {
+			if _, err := a.writeMatchesChunked(fopt, opt, res, io.Discard, int64(len(data)), 8); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 // A cap that lands inside a match block must not overshoot --limit: the

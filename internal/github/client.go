@@ -774,35 +774,55 @@ func (c *Client) listJobsParallel(ctx context.Context, pagePath func(int) string
 // GitHub answers with a redirect to short-lived storage, which the client
 // follows. The caller must close the returned reader.
 func (c *Client) DownloadJobLog(ctx context.Context, repo Repo, jobID int64) (io.ReadCloser, error) {
+	body, _, _, err := c.DownloadJobLogConditional(ctx, repo, jobID, "")
+	return body, err
+}
+
+// DownloadJobLogConditional is DownloadJobLog with an optional If-None-Match
+// precondition. A finished job's log never changes, so a validator makes a
+// re-check cost a few hundred bytes instead of the whole archive: a partial
+// log that is still being written, or an unchanged one, answers 304 and the
+// cached bytes stay current.
+//
+// notModified reports the 304, in which case body is nil. validator is the
+// response's ETag, empty when the server offered none.
+func (c *Client) DownloadJobLogConditional(ctx context.Context, repo Repo, jobID int64, etag string) (io.ReadCloser, string, bool, error) {
 	if err := repo.Validate(); err != nil {
-		return nil, err
+		return nil, "", false, err
 	}
 	path := fmt.Sprintf("%s/actions/jobs/%d/logs", c.repoPath(repo), jobID)
 	var lastErr error
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, "", false, err
 		}
 		req, err := c.newRequest(ctx, http.MethodGet, path)
 		if err != nil {
-			return nil, &Error{Kind: KindBadResponse, Message: err.Error()}
+			return nil, "", false, &Error{Kind: KindBadResponse, Message: err.Error()}
+		}
+		if etag != "" {
+			req.Header.Set("If-None-Match", etag)
 		}
 		resp, err := c.downloadClient().Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, "", false, ctx.Err()
 			}
 			lastErr = &Error{Kind: KindNetwork, Message: c.scrub(err.Error()), Hint: "retrieving log for job " + strconv.FormatInt(jobID, 10)}
 			if attempt >= c.maxRetries() {
-				return nil, lastErr
+				return nil, "", false, lastErr
 			}
 			if err := c.sleep(ctx, c.backoff(attempt)); err != nil {
-				return nil, err
+				return nil, "", false, err
 			}
 			continue
 		}
+		if resp.StatusCode == http.StatusNotModified && etag != "" {
+			resp.Body.Close()
+			return nil, etag, true, nil
+		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			return resp.Body, nil
+			return resp.Body, resp.Header.Get("ETag"), false, nil
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
@@ -815,27 +835,27 @@ func (c *Client) DownloadJobLog(ctx context.Context, repo Repo, jobID int64) (io
 			if limited {
 				lastErr = &Error{Kind: KindRateLimit, StatusCode: resp.StatusCode, Message: messageFromBody(body, "rate limit exceeded"), RetryAfter: wait}
 				if attempt >= c.maxRetries() || wait > c.maxWait() {
-					return nil, lastErr
+					return nil, "", false, lastErr
 				}
 				if err := c.sleep(ctx, wait); err != nil {
-					return nil, err
+					return nil, "", false, err
 				}
 				continue
 			}
 		}
 		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-			return nil, &Error{Kind: KindNotFound, StatusCode: resp.StatusCode, Message: "job log is not available (expired retention or no output)"}
+			return nil, "", false, &Error{Kind: KindNotFound, StatusCode: resp.StatusCode, Message: "job log is not available (expired retention or no output)"}
 		}
 		if resp.StatusCode >= 500 {
 			lastErr = c.apiError(resp, body, path)
 			if attempt >= c.maxRetries() {
-				return nil, lastErr
+				return nil, "", false, lastErr
 			}
 			if err := c.sleep(ctx, c.backoff(attempt)); err != nil {
-				return nil, err
+				return nil, "", false, err
 			}
 			continue
 		}
-		return nil, c.apiError(resp, body, path)
+		return nil, "", false, c.apiError(resp, body, path)
 	}
 }

@@ -4,7 +4,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"unicode/utf8"
+
+	"github.com/0xA672/rnv/internal/textsafe"
 )
 
 // jobLogRef describes where a job log lives for evidence references.
@@ -195,25 +196,7 @@ func mdEscape(s string) string {
 // stripControl replaces newlines and tabs with spaces and drops other C0/C1
 // control characters. Job names come from user-authored workflow YAML, so they
 // can carry ANSI escapes or fake section markers into derived artifacts.
-func stripControl(s string) string {
-	var b strings.Builder
-	changed := false
-	for _, r := range s {
-		switch {
-		case r == '\n' || r == '\r' || r == '\t':
-			b.WriteByte(' ')
-			changed = true
-		case r < 0x20 || (r >= 0x7f && r < 0xa0):
-			changed = true
-		default:
-			b.WriteRune(r)
-		}
-	}
-	if !changed {
-		return s
-	}
-	return b.String()
-}
+func stripControl(s string) string { return textsafe.StripControl(s) }
 
 // OneLine makes a user-authored value safe for a single-line output field. Job
 // names come from workflow YAML, so log headers and `job:line:` prefixes use the
@@ -222,11 +205,4 @@ func stripControl(s string) string {
 func OneLine(s string) string { return oneLine(s) }
 
 // oneLine makes a value safe for a single-line report field or log header.
-func oneLine(s string) string {
-	s = strings.Join(strings.Fields(stripControl(s)), " ")
-	const max = 200
-	if utf8.RuneCountInString(s) <= max {
-		return s
-	}
-	return string([]rune(s)[:max]) + "…"
-}
+func oneLine(s string) string { return textsafe.OneLine(s) }

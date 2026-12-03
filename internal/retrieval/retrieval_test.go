@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -360,5 +362,159 @@ func TestPlainLogStartingWithPKIsStoredVerbatim(t *testing.T) {
 	}
 	if got.Lines != 2 {
 		t.Fatalf("lines = %d, want 2", got.Lines)
+	}
+}
+
+// A plain log is classified from the bytes it already streams, so it must be
+// written exactly once, straight into its staging file. A leftover download-*
+// in tmp/ would mean the old two-pass pipeline is back.
+func TestPlainLogIsWrittenOnceWithNoTempCopy(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "first line\nsecond line\n")
+	}))
+	defer srv.Close()
+
+	c := github.NewClient("")
+	c.BaseURL = srv.URL
+	c.MaxRetries = 0
+	store := cache.New(t.TempDir())
+	repo := github.Repo{Owner: "o", Name: "r"}
+	run := github.Run{ID: 21, Attempt: 1}
+
+	res, err := Fetch(context.Background(), c, store, repo, run,
+		[]github.Job{{ID: 70, Name: "plain", Status: "completed", Conclusion: "success"}}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Jobs[0].State != Complete {
+		t.Fatalf("state = %s (%s)", res.Jobs[0].State, res.Jobs[0].Reason)
+	}
+	entries, err := os.ReadDir(filepath.Join(store.Root, "tmp"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		t.Fatalf("plain log left a temporary copy: %s", e.Name())
+	}
+	// The staging sweep must have nothing to do either: no .log-* survives a
+	// committed retrieval.
+	logDir, err := os.ReadDir(store.LogDir(repo, run.ID, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range logDir {
+		if strings.HasPrefix(e.Name(), ".log-") {
+			t.Fatalf("staging file survived commit: %s", e.Name())
+		}
+	}
+}
+
+// The record is written before the body is renamed into place. If the rename
+// fails, the record must not keep claiming a log that is not there: the next
+// run would treat it as a hit and read a missing file.
+func TestCommitFailureIsRecordedNotClaimed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "content\n")
+	}))
+	defer srv.Close()
+
+	c := github.NewClient("")
+	c.BaseURL = srv.URL
+	c.MaxRetries = 0
+	store := cache.New(t.TempDir())
+	repo := github.Repo{Owner: "o", Name: "r"}
+	run := github.Run{ID: 22, Attempt: 1}
+	// A directory at the final path makes the rename fail on every platform.
+	if err := os.MkdirAll(store.LogPath(repo, run.ID, 1, 71), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Fetch(context.Background(), c, store, repo, run,
+		[]github.Job{{ID: 71, Name: "job", Status: "completed", Conclusion: "success"}}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Jobs[0].State != Failed {
+		t.Fatalf("state = %s, want failed", res.Jobs[0].State)
+	}
+	rec, ok, err := store.LoadLogRecord(repo, run.ID, 1, 71)
+	if err != nil || !ok {
+		t.Fatalf("record missing: ok=%v err=%v", ok, err)
+	}
+	if rec.State == "complete" {
+		t.Fatalf("record still claims a committed log: %#v", rec)
+	}
+	// Nothing staged may be left behind either.
+	logDir, err := os.ReadDir(store.LogDir(repo, run.ID, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range logDir {
+		if strings.HasPrefix(e.Name(), ".log-") {
+			t.Fatalf("failed commit left a staging file: %s", e.Name())
+		}
+	}
+}
+
+// A finished job's log is immutable, so a stored validator turns a re-check into
+// a 304 instead of another full transfer.
+func TestRefreshUsesBodyETag(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		seen    []string
+		payload = "cached line one\ncached line two\n"
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Header.Get("If-None-Match"))
+		mu.Unlock()
+		if r.Header.Get("If-None-Match") == `"v1"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"v1"`)
+		io.WriteString(w, payload)
+	}))
+	defer srv.Close()
+
+	c := github.NewClient("")
+	c.BaseURL = srv.URL
+	c.MaxRetries = 0
+	store := cache.New(t.TempDir())
+	repo := github.Repo{Owner: "o", Name: "r"}
+	run := github.Run{ID: 23, Attempt: 1}
+	jobs := []github.Job{{ID: 72, Name: "job", Status: "completed", Conclusion: "success"}}
+
+	first, err := Fetch(context.Background(), c, store, repo, run, jobs, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Jobs[0].State != Complete || first.Jobs[0].FromCache {
+		t.Fatalf("first fetch = %#v", first.Jobs[0])
+	}
+	rec, _, err := store.LoadLogRecord(repo, run.ID, 1, 72)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.BodyETag != `"v1"` {
+		t.Fatalf("stored validator = %q", rec.BodyETag)
+	}
+
+	second, err := Fetch(context.Background(), c, store, repo, run, jobs, Options{Refresh: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := second.Jobs[0]
+	if got.State != Complete || !got.FromCache {
+		t.Fatalf("refetch = %#v", got)
+	}
+	if got.Bytes != int64(len(payload)) || got.Lines != 2 {
+		t.Fatalf("304 result loses the cached measurements: %#v", got)
+	}
+	mu.Lock()
+	sent := append([]string(nil), seen...)
+	mu.Unlock()
+	if len(sent) != 2 || sent[0] != "" || sent[1] != `"v1"` {
+		t.Fatalf("conditional headers = %#v", sent)
 	}
 }

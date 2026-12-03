@@ -117,6 +117,42 @@ func BenchmarkStreamFilterNoPattern16MiB(b *testing.B) {
 	}
 }
 
+// Rare patterns are the C3 target: almost every byte belongs to a line that can
+// never match, so the benchmark isolates what block-level gating could skip.
+func BenchmarkStreamFilterRareLiteral16MiB(b *testing.B) {
+	data := synthLog(16 << 20)
+	opt := FilterOptions{Literal: []byte("needle-not-in-this-log")}
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := StreamFilter(bytes.NewReader(data), opt, DefaultMaxLineBytes)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if res.MatchCount != 0 || res.TotalLines == 0 {
+			b.Fatalf("matches = %d, total = %d", res.MatchCount, res.TotalLines)
+		}
+	}
+}
+
+func BenchmarkStreamFilterRareRegex16MiB(b *testing.B) {
+	data := synthLog(16 << 20)
+	opt := FilterOptions{Pattern: regexp.MustCompile(`needle-not-in-this-log`)}
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := StreamFilter(bytes.NewReader(data), opt, DefaultMaxLineBytes)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if res.MatchCount != 0 || res.TotalLines == 0 {
+			b.Fatalf("matches = %d, total = %d", res.MatchCount, res.TotalLines)
+		}
+	}
+}
+
 func BenchmarkTailLines16MiB(b *testing.B) {
 	data := synthLog(16 << 20)
 	b.SetBytes(int64(len(data)))

@@ -166,11 +166,14 @@ func ParseArgs(args []string) (Options, error) {
 					}
 					i++
 					val = args[i]
-				} else if val == "" && name != "grep" {
-					// `--out=` used to clear the value, and normalize then filled in
-					// the default: the user asked for one path and got another. An
-					// empty --grep is a valid pattern (it matches every line).
-					return opt, fmt.Errorf("flag --%s needs a value", name)
+				}
+				if val == "" {
+					// Both `--flag=` and `--flag ""` must be rejected. An empty
+					// value either clears a setting whose default then silently
+					// applies (`--out`), or (for --grep) selects raw-log output
+					// instead of a search, which is a mode change rather than a
+					// pattern that matches every line.
+					return opt, fmt.Errorf("flag --%s needs a non-empty value", name)
 				}
 				if err := setValue(&opt, name, val); err != nil {
 					return opt, err
@@ -555,7 +558,7 @@ Output:
                          summary on stderr
   --no-color, --plain    Disable color
   --stdout               Request stdout explicitly; logs already writes there
-  --no-logs              Fetch metadata only (show, jobs)
+  --no-logs              Fetch metadata only (show)
   --check                Exit non-zero when the CI conclusion is unsuccessful
   --verbose              Log retrieval and cache decisions to stderr
 

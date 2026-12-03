@@ -413,6 +413,31 @@ func TestParallelGrepOutputMatchesSerial(t *testing.T) {
 	}
 }
 
+// Without --limit the grep path streams each job through a bounded pipe into an
+// ordered drain. The output must not depend on how many scanners run at once.
+func TestStreamingGrepOutputMatchesSerial(t *testing.T) {
+	e := newTestEnv(t)
+	e.gh.logs[1] = "error one\nok\nerror two\n"
+	e.gh.logs[3] = "ok\nerror three\n"
+
+	code, one, errOut := e.run("logs", "--grep", "error", "--concurrency", "1")
+	if code != ExitOK {
+		t.Fatalf("one worker exit = %d, stderr = %s", code, errOut)
+	}
+	code, many, errOut := e.run("logs", "--grep", "error", "--concurrency", "3")
+	if code != ExitOK {
+		t.Fatalf("three workers exit = %d, stderr = %s", code, errOut)
+	}
+	if one != many {
+		t.Fatalf("concurrent streaming output differs:\n--- one ---\n%s\n--- many ---\n%s", one, many)
+	}
+	for _, want := range []string{"error one", "error two", "error three", "===== job:"} {
+		if !strings.Contains(one, want) {
+			t.Fatalf("missing %q in:\n%s", want, one)
+		}
+	}
+}
+
 func TestIncompleteRetrievalExitCode(t *testing.T) {
 	e := newTestEnv(t)
 	e.gh.missingLogs[2] = true
@@ -480,6 +505,10 @@ func TestUsageErrors(t *testing.T) {
 		// filled in a default: the user asked for one path and got another.
 		{"export", "-o="},
 		{"--out="},
+		// An empty pattern would silently select raw-log output instead of a
+		// search, which is a different mode rather than "match every line".
+		{"logs", "--grep="},
+		{"logs", "--grep", ""},
 		// --context sizes a per-match ring, so it is bounded rather than unbounded.
 		{"logs", "--context", "1001"},
 	}

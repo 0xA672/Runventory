@@ -207,8 +207,12 @@ func (s *Store) SaveRunWithETag(repo github.Repo, run github.Run, etag string) e
 	if err := checkCacheable(run); err != nil {
 		return err
 	}
-	return writeJSON(s.runFile(repo, run.ID, run.Attempt, "run.json"),
-		RunEntry{CachedAt: time.Now().UTC(), ETag: etag, Run: run})
+	if err := writeJSON(s.runFile(repo, run.ID, run.Attempt, "run.json"),
+		RunEntry{CachedAt: time.Now().UTC(), ETag: etag, Run: run}); err != nil {
+		return err
+	}
+	s.invalidateIndex()
+	return nil
 }
 
 // LoadRun reads cached run metadata.
@@ -243,8 +247,12 @@ func (s *Store) SaveJobs(repo github.Repo, run github.Run, jobs []github.Job) er
 	if attempt <= 0 {
 		attempt = 1
 	}
-	return writeJSON(s.runFile(repo, run.ID, attempt, "jobs.json"),
-		JobsEntry{CachedAt: time.Now().UTC(), Jobs: jobs})
+	if err := writeJSON(s.runFile(repo, run.ID, attempt, "jobs.json"),
+		JobsEntry{CachedAt: time.Now().UTC(), Jobs: jobs}); err != nil {
+		return err
+	}
+	s.invalidateIndex()
+	return nil
 }
 
 // LoadJobs reads cached job metadata.
@@ -307,7 +315,11 @@ func (s *Store) SaveLogRecord(repo github.Repo, runID int64, attempt int, rec Lo
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	return writeJSON(filepath.Join(dir, fmt.Sprintf("%d.json", rec.JobID)), rec)
+	if err := writeJSON(filepath.Join(dir, fmt.Sprintf("%d.json", rec.JobID)), rec); err != nil {
+		return err
+	}
+	s.invalidateIndex()
+	return nil
 }
 
 // OpenLog opens a cached log for streaming. The caller must close it.
@@ -358,11 +370,16 @@ func (s *Store) Clear() error {
 	if err := fsutil.GuardReplaceable(abs); err != nil {
 		return err
 	}
-	versionDir := filepath.Join(abs, Version)
-	if !fsutil.Exists(versionDir) {
-		return nil
+	// trash/ and tmp/ hold only detached directories and abandoned staging
+	// files, and Info counts them as part of the footprint. Removing them too is
+	// what makes an explicit clear leave nothing the next `cache info` reports.
+	var errs []error
+	for _, sub := range []string{Version, "trash", "tmp"} {
+		if err := os.RemoveAll(filepath.Join(abs, sub)); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return os.RemoveAll(versionDir)
+	return errors.Join(errs...)
 }
 
 // PruneOptions bounds the cache. A zero field disables that bound; the orphan
@@ -418,6 +435,15 @@ type cacheIndex struct {
 }
 
 func (s *Store) indexPath() string { return filepath.Join(s.Root, Version, indexName) }
+
+// invalidateIndex drops the prune snapshot after a write changes what is on
+// disk. The snapshot is validated by run-directory membership only, so adding
+// logs to an existing run would otherwise leave Info and Prune using stale
+// sizes. It is an accelerator, so a failed unlink is harmless: the walk remains
+// authoritative and the next prune rewrites it.
+func (s *Store) invalidateIndex() {
+	_ = os.Remove(s.indexPath())
+}
 
 func (s *Store) loadIndex() (cacheIndex, bool) {
 	var idx cacheIndex
@@ -648,7 +674,26 @@ func sweepOrphanBodies(runDir string) (files int, bytes int64, err error) {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".log") {
+		if entry.IsDir() {
+			continue
+		}
+		if strings.HasPrefix(name, ".log-") {
+			// Retrieval streams each log into a staging file inside jobs/ and
+			// renames it into place, so a killed process leaves one behind. The
+			// mtime check keeps a live download safe: a file still being written
+			// has a fresh timestamp, the same protection tmp/ staging gets.
+			info, infoErr := entry.Info()
+			if infoErr != nil || time.Since(info.ModTime()) < downloadTempRetention {
+				continue
+			}
+			if os.Remove(filepath.Join(jobsDir, name)) != nil {
+				continue
+			}
+			files++
+			bytes += info.Size()
+			continue
+		}
+		if !strings.HasSuffix(name, ".log") {
 			continue
 		}
 		record := strings.TrimSuffix(name, ".log") + ".json"
@@ -701,8 +746,14 @@ func scanRun(runDir string) (runMeta, error) {
 	if err != nil {
 		return meta, err
 	}
+	// CachedAt dates the metadata, but retrieval writes logs after the metadata
+	// was cached, so it can be older than the newest byte on disk. Taking the
+	// later of the two keeps age eviction honest: a run retrieved today must not
+	// look as old as its metadata, and a run whose files were refreshed later is
+	// dated by those files.
 	var entry RunEntry
-	if ok, readErr := readJSON(filepath.Join(runDir, "run.json"), &entry); readErr == nil && ok && !entry.CachedAt.IsZero() {
+	if ok, readErr := readJSON(filepath.Join(runDir, "run.json"), &entry); readErr == nil && ok &&
+		entry.CachedAt.After(meta.at) {
 		meta.at = entry.CachedAt
 	}
 	return meta, nil

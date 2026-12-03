@@ -420,6 +420,10 @@ type countWriter struct {
 	last  byte
 }
 
+// newlineSeq is the needle for counting lines. Declared once so a per-Write
+// count does not allocate a slice for a single byte.
+var newlineSeq = []byte{'\n'}
+
 func (c *countWriter) Write(p []byte) (int, error) {
 	if c.max > 0 && c.bytes+int64(len(p)) > c.max {
 		return 0, errTooLarge
@@ -427,7 +431,7 @@ func (c *countWriter) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	if n > 0 {
 		c.bytes += int64(n)
-		c.lines += bytes.Count(p[:n], []byte{'\n'})
+		c.lines += bytes.Count(p[:n], newlineSeq)
 		c.last = p[n-1]
 	}
 	return n, err

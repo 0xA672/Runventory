@@ -2,6 +2,7 @@ package inspection
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"reflect"
 	"regexp"
@@ -603,5 +604,118 @@ func TestLineScannerMultiChunkLongLine(t *testing.T) {
 	}
 	if len(got.Matches[1].Text) != 1024 {
 		t.Fatalf("long line prefix = %d bytes, want 1024", len(got.Matches[1].Text))
+	}
+}
+
+// StreamFilterFn must deliver exactly what StreamFilter collects, including
+// context blocks and the MaxMatches cap, while holding only the context window.
+func TestStreamFilterFnMatchesStreamFilter(t *testing.T) {
+	content := "alpha\nerr one\nbeta\nerr two\ngamma\nerr three\n"
+	cases := []FilterOptions{
+		{Pattern: regexp.MustCompile("err")},
+		{Pattern: regexp.MustCompile("err"), Context: 1},
+		{Pattern: regexp.MustCompile("err"), Context: 2, MaxMatches: 2},
+		{Pattern: regexp.MustCompile("err|alpha|gamma"), Context: 1},
+		{Literal: []byte("err"), Context: 1},
+	}
+	for i, opt := range cases {
+		want, err := StreamFilter(strings.NewReader(content), opt, DefaultMaxLineBytes)
+		if err != nil {
+			t.Fatalf("case %d: StreamFilter: %v", i, err)
+		}
+		var got []Match
+		stats, err := StreamFilterFn(strings.NewReader(content), opt, DefaultMaxLineBytes, func(m Match) error {
+			got = append(got, m)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("case %d: StreamFilterFn: %v", i, err)
+		}
+		if stats.TotalLines != want.TotalLines || stats.MatchCount != want.MatchCount ||
+			stats.CapApplied != want.CapApplied || stats.TruncatedLines != want.TruncatedLines {
+			t.Fatalf("case %d: stats = %+v, want total=%d matches=%d cap=%v truncated=%d",
+				i, stats, want.TotalLines, want.MatchCount, want.CapApplied, want.TruncatedLines)
+		}
+		if !reflect.DeepEqual(got, want.Matches) {
+			t.Fatalf("case %d: emitted matches = %#v, want %#v", i, got, want.Matches)
+		}
+	}
+}
+
+// An emit failure must stop the scan and surface to the caller.
+func TestStreamFilterFnStopsOnEmitError(t *testing.T) {
+	stop := errors.New("stop")
+	emitted := 0
+	_, err := StreamFilterFn(strings.NewReader("err\nok\nerr\n"),
+		FilterOptions{Pattern: regexp.MustCompile("err")}, DefaultMaxLineBytes,
+		func(Match) error {
+			emitted++
+			return stop
+		})
+	if !errors.Is(err, stop) {
+		t.Fatalf("err = %v, want %v", err, stop)
+	}
+	if emitted != 1 {
+		t.Fatalf("emitted %d matches after the first error, want 1", emitted)
+	}
+}
+
+// The alternation automaton must match exactly what the regexp matches, case
+// sensitivity included.
+func TestAlternationAutomatonMatchesRegexp(t *testing.T) {
+	const pat = "err|fail|timeout"
+	re := regexp.MustCompile(pat)
+	opt := FilterOptions{Pattern: re}.withPrefilter()
+	if opt.literalSet == nil {
+		t.Fatal("no automaton built for a plain literal alternation")
+	}
+	for _, line := range []string{
+		"error: boom", "an err", "FAIL fast", "fail", "timeout after 1s", "ERROR", "fine", "",
+	} {
+		want := re.MatchString(line)
+		if got := opt.matchBytes([]byte(line)); got != want {
+			t.Fatalf("%q: matchBytes = %v, want %v", line, got, want)
+		}
+		if got := opt.matchText(line); got != want {
+			t.Fatalf("%q: matchText = %v, want %v", line, got, want)
+		}
+	}
+}
+
+// Suffix relationships are where a multi-needle scan tends to go wrong: matching
+// "error" must also report "err", and the failure links are what make that work.
+// The regexp parser factors such alternations, so the automaton is exercised
+// directly here.
+func TestAutomatonHandlesSuffixNeedles(t *testing.T) {
+	needles := [][]byte{[]byte("err"), []byte("error"), []byte("erro"), []byte("timeout")}
+	a := buildAutomaton(needles, false)
+	want := func(line string) bool {
+		for _, n := range needles {
+			if bytes.Contains([]byte(line), n) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, line := range []string{"err", "error", "erro", "errno", "timed out", "timeout", "ok", "ERR"} {
+		if got := a.Match([]byte(line)); got != want(line) {
+			t.Fatalf("%q: automaton = %v, want %v", line, got, want(line))
+		}
+	}
+}
+
+// Past the table-size cap the automaton is not built and the per-literal loop
+// must still produce the right answer.
+func TestAlternationFallsBackWhenTooLarge(t *testing.T) {
+	long := strings.Repeat("x", maxAutomatonNeedleBytes-len("aaa")+1)
+	re := regexp.MustCompile("aaa|" + long)
+	opt := FilterOptions{Pattern: re}.withPrefilter()
+	if opt.literalSet != nil {
+		t.Fatal("automaton built past maxAutomatonNeedleBytes")
+	}
+	for _, line := range []string{"aaa", long, "aab"} {
+		if got, want := opt.matchBytes([]byte(line)), re.MatchString(line); got != want {
+			t.Fatalf("%q: got %v, want %v", line, got, want)
+		}
 	}
 }

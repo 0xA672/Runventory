@@ -54,12 +54,19 @@ type FilterOptions struct {
 	// escapes and allocates, which is exactly the cost these paths exist to avoid.
 	prefilter    []byte
 	prefilterStr string
+	// literalStr is Literal in string form, derived by withPrefilter so the
+	// already-decoded path never converts per line.
+	literalStr string
 	// literals is derived from Pattern by withPrefilter: when the pattern is
 	// nothing but a top-level alternation of plain literals, matching reduces to
 	// "the line contains one of these". Searching for a handful of known-bad
 	// strings is the common CI case, and byte search beats the regexp engine.
 	literals    [][]byte
 	literalStrs []string
+	// literalSet is an Aho-Corasick automaton over literals. When it fits the
+	// size cap, one linear scan replaces one bytes.Contains pass per literal;
+	// nil means the loop over literals is used instead.
+	literalSet *automaton
 }
 
 // maxAlternationLiterals bounds the extracted set. Each branch costs one byte
@@ -67,17 +74,33 @@ type FilterOptions struct {
 // turned into an unbounded scan.
 const maxAlternationLiterals = 32
 
+// maxAutomatonNeedleBytes bounds the total literal bytes an automaton is built
+// for. The transition table costs 512 bytes per state, so a few kilobytes of
+// needles is the point where reusing per-literal byte searches wins; past it the
+// loop stays and no large table is allocated per scan.
+const maxAutomatonNeedleBytes = 4 << 10
+
 // withPrefilter derives the cheap matchers once per search rather than once per
 // line.
 func (opt FilterOptions) withPrefilter() FilterOptions {
+	if opt.Literal != nil {
+		// The decoded path needs a string form of a plain literal too. It is
+		// derived here so matchText never converts per line.
+		opt.literalStr = string(opt.Literal)
+	}
 	if opt.Literal != nil || opt.Pattern == nil {
 		return opt
 	}
 	if lits := alternationLiterals(opt.Pattern); lits != nil {
 		opt.literals = lits
 		opt.literalStrs = make([]string, len(lits))
+		total := 0
 		for i, lit := range lits {
 			opt.literalStrs[i] = string(lit)
+			total += len(lit)
+		}
+		if total <= maxAutomatonNeedleBytes {
+			opt.literalSet = buildAutomaton(lits, false)
 		}
 		return opt
 	}
@@ -136,6 +159,8 @@ func (opt FilterOptions) matchBytes(line []byte) bool {
 	switch {
 	case opt.Literal != nil:
 		return bytes.Contains(line, opt.Literal)
+	case opt.literalSet != nil:
+		return opt.literalSet.Match(line)
 	case opt.literals != nil:
 		for _, literal := range opt.literals {
 			if bytes.Contains(line, literal) {
@@ -157,7 +182,12 @@ func (opt FilterOptions) matchBytes(line []byte) bool {
 func (opt FilterOptions) matchText(text string) bool {
 	switch {
 	case opt.Literal != nil:
-		return bytes.Contains([]byte(text), opt.Literal)
+		if opt.literalStr == "" {
+			// Defensive: a caller that skipped withPrefilter still gets a correct
+			// answer, at the cost of the conversion it opted out of.
+			return bytes.Contains([]byte(text), opt.Literal)
+		}
+		return strings.Contains(text, opt.literalStr)
 	case opt.literalStrs != nil:
 		for _, literal := range opt.literalStrs {
 			if strings.Contains(text, literal) {
@@ -191,8 +221,8 @@ type FilterResult struct {
 	// CapApplied reports that matches were omitted by MaxMatches.
 	CapApplied bool
 	// TruncatedLines counts lines that exceeded the streaming line limit and
-	// were matched on a prefix only. Zero for in-memory filtering, which has no
-	// such limit.
+	// were therefore evaluated on a prefix only: a match past the prefix is not
+	// found. Zero for in-memory filtering, which has no such limit.
 	TruncatedLines int
 }
 
@@ -312,24 +342,35 @@ var asciiFold = func() (t [256]byte) {
 	return t
 }()
 
-// gateAutomaton is an Aho-Corasick automaton over gateNeedles: it decides
-// "does this line contain any needle" in one linear pass with no allocation,
-// which is what makes findings extraction scale to large logs.
+// automaton is an Aho-Corasick automaton: it decides "does this line contain
+// any needle" in one linear pass with no allocation, which is what makes
+// findings extraction scale to large logs.
 //
-// Transitions are indexed by the raw input byte (0-255) and the automaton is
-// built over folded bytes, so case-insensitivity costs nothing at scan time.
-// The table is dense: with a small, fixed needle set it is a few tens of
-// kilobytes and stays in cache, which beats a sparse map lookup per byte.
-type gateAutomaton struct {
+// Transitions are indexed by the raw input byte (0-255). With fold set the
+// automaton is built over folded bytes, so case-insensitivity costs nothing at
+// scan time; user-supplied grep literals are case-sensitive and are built
+// without folding. The table is dense: with a small needle set it is a few tens
+// of kilobytes and stays in cache, which beats a sparse map lookup per byte.
+type automaton struct {
 	next  []uint16
 	match []bool
 }
 
 const gateWidth = 256
 
-// buildGateAutomaton compiles needles into an automaton. It runs once, from
-// needsPatterns, under sync.Once.
-func buildGateAutomaton(needles [][]byte) *gateAutomaton {
+// buildGateAutomaton compiles the case-insensitive gate needles.
+func buildGateAutomaton(needles [][]byte) *automaton { return buildAutomaton(needles, true) }
+
+// buildAutomaton compiles needles into an automaton. It runs once per needle
+// set: from needsPatterns under sync.Once for the gate, and from withPrefilter
+// once per user search.
+func buildAutomaton(needles [][]byte, fold bool) *automaton {
+	foldByte := func(b byte) byte {
+		if fold {
+			return asciiFold[b]
+		}
+		return b
+	}
 	// Build the trie over folded bytes, then widen it to raw-byte transitions:
 	// row[c] and row[fold(c)] always resolve to the same state, so the scan
 	// never has to fold the input.
@@ -342,7 +383,7 @@ func buildGateAutomaton(needles [][]byte) *gateAutomaton {
 	for _, needle := range needles {
 		state := uint16(0)
 		for _, c := range needle {
-			b := asciiFold[c]
+			b := foldByte(c)
 			nxt, ok := rows[state][b]
 			if !ok {
 				nxt = newState()
@@ -402,14 +443,15 @@ func buildGateAutomaton(needles [][]byte) *gateAutomaton {
 	for state := range rows {
 		base := state * gateWidth
 		for c := 0; c < gateWidth; c++ {
-			next[base+c] = gotoFn(uint16(state), asciiFold[byte(c)])
+			next[base+c] = gotoFn(uint16(state), foldByte(byte(c)))
 		}
 	}
-	return &gateAutomaton{next: next, match: final}
+	return &automaton{next: next, match: final}
 }
 
-// Match reports whether line contains any gate needle, case-insensitively.
-func (a *gateAutomaton) Match(line []byte) bool {
+// Match reports whether line contains any needle, comparing bytes as the
+// automaton was built (folded or exact).
+func (a *automaton) Match(line []byte) bool {
 	next, match := a.next, a.match
 	state := 0
 	for _, c := range line {
@@ -423,7 +465,7 @@ func (a *gateAutomaton) Match(line []byte) bool {
 
 var (
 	gateOnce sync.Once
-	gate     *gateAutomaton
+	gate     *automaton
 )
 
 // needsPatterns reports whether line could match at least one pattern. It is a
@@ -546,14 +588,26 @@ func (s *lineScanner) nextBytes() ([]byte, bool, error) {
 }
 
 // lineRing keeps the last size lines in constant space.
+//
+// Each slot owns the bytes of one line, so buffering context costs no per-line
+// allocation and no string conversion: text is materialized by snapshot only for
+// lines that actually become before-context of a stored match. A slot's bytes
+// are copied on push because the scanner's slice is only valid until its next
+// call; snapshot copies again, so callers own what they receive.
 type lineRing struct {
-	buf  []Line
+	buf  []ringSlot
 	next int
 	n    int
 }
 
+type ringSlot struct {
+	text []byte
+	num  int
+}
+
 // reset prepares the ring for size entries, reusing the previous backing array
-// when it is large enough so repeated scans of many logs do not reallocate.
+// and each slot's buffer when they are large enough so repeated scans of many
+// logs do not reallocate.
 func (r *lineRing) reset(size int) {
 	if size <= 0 {
 		r.buf = r.buf[:0]
@@ -562,26 +616,41 @@ func (r *lineRing) reset(size int) {
 	}
 	if cap(r.buf) >= size {
 		r.buf = r.buf[:size]
-		r.next, r.n = 0, 0
-		return
+	} else {
+		r.buf = make([]ringSlot, size)
 	}
-	r.buf = make([]Line, size)
-	r.next = 0
-	r.n = 0
+	r.next, r.n = 0, 0
 }
 
-func (r *lineRing) push(l Line) {
+// pushBuf records one raw line, copying it into the slot's own buffer.
+func (r *lineRing) pushBuf(number int, raw []byte) {
 	if len(r.buf) == 0 {
 		return
 	}
-	r.buf[r.next] = l
+	slot := &r.buf[r.next]
+	slot.text = append(slot.text[:0], raw...)
+	slot.num = number
 	r.next = (r.next + 1) % len(r.buf)
 	if r.n < len(r.buf) {
 		r.n++
 	}
 }
 
-// snapshot returns the buffered lines oldest first.
+// push records one already-decoded line.
+func (r *lineRing) push(l Line) {
+	if len(r.buf) == 0 {
+		return
+	}
+	slot := &r.buf[r.next]
+	slot.text = append(slot.text[:0], l.Text...)
+	slot.num = l.Number
+	r.next = (r.next + 1) % len(r.buf)
+	if r.n < len(r.buf) {
+		r.n++
+	}
+}
+
+// snapshot returns the buffered lines oldest first, as owned strings.
 func (r *lineRing) snapshot() []Line {
 	if r.n == 0 {
 		return nil
@@ -589,14 +658,15 @@ func (r *lineRing) snapshot() []Line {
 	out := make([]Line, 0, r.n)
 	start := (r.next - r.n + len(r.buf)) % len(r.buf)
 	for i := 0; i < r.n; i++ {
-		out = append(out, r.buf[(start+i)%len(r.buf)])
+		slot := &r.buf[(start+i)%len(r.buf)]
+		out = append(out, Line{Number: slot.num, Text: string(slot.text)})
 	}
 	return out
 }
 
 // openMatch is one match still collecting after-context.
 type openMatch struct {
-	idx       int
+	m         Match
 	remaining int
 }
 
@@ -623,23 +693,36 @@ func EachLine(r io.Reader, maxLine int, fn func(line []byte, truncated bool) boo
 	}
 }
 
-// StreamFilter scans r line by line and returns the result Filter produces for
-// the same content, while holding only the context window in memory. This is
-// what keeps inspection independent of log size.
+// FilterStats is what a streaming search reports without retaining matches, so
+// its memory is bounded no matter how many matches a log contains.
+type FilterStats struct {
+	TotalLines     int
+	MatchCount     int
+	CapApplied     bool
+	TruncatedLines int
+}
+
+// StreamFilterFn is StreamFilter with each match delivered as soon as its
+// after-context window closes (or at EOF), so a caller that renders matches as
+// they arrive holds only the context window in memory regardless of match count.
+// This is what makes `--grep` without a limit independent of log size.
 //
 // Patterns are matched per line, which is also how output is reported
 // (`job:line:`), so a pattern relying on embedded newlines will not match.
-func StreamFilter(r io.Reader, opt FilterOptions, maxLine int) (FilterResult, error) {
+// Returning an error from emit stops the scan and returns it with the counts
+// accumulated so far.
+func StreamFilterFn(r io.Reader, opt FilterOptions, maxLine int, emit func(Match) error) (FilterStats, error) {
 	opt = opt.withPrefilter()
-	var res FilterResult
+	var stats FilterStats
 	ctx := opt.Context
 	if ctx < 0 {
 		ctx = 0
 	}
 	sc := newLineScanner(r, maxLine)
 	var (
-		ring lineRing
-		open []openMatch
+		ring    lineRing
+		pending []openMatch
+		stored  int
 	)
 	ring.reset(ctx)
 
@@ -649,18 +732,17 @@ func StreamFilter(r io.Reader, opt FilterOptions, maxLine int) (FilterResult, er
 			break
 		}
 		if err != nil {
-			return res, err
+			return stats, err
 		}
-		res.TotalLines++
+		stats.TotalLines++
 		if truncated {
-			res.TruncatedLines++
+			stats.TruncatedLines++
 		}
-		number := res.TotalLines
+		number := stats.TotalLines
 
 		// A line is converted from bytes to a string at most once, and only
-		// when it can still reach the output: as a match, as context before a
-		// later match, or as after-context of an open one. Lines the cap or the
-		// window drops cost no allocation.
+		// when the match being emitted or collected needs it. Context lines stay
+		// bytes in the ring and are only materialized when a match adopts them.
 		var (
 			text      string
 			converted bool
@@ -673,47 +755,78 @@ func StreamFilter(r io.Reader, opt FilterOptions, maxLine int) (FilterResult, er
 			return text
 		}
 
-		// Deliver this line to matches still collecting after-context.
-		// Compact in place as entries finish so the scan stays O(matches ever
-		// open) rather than O(lines x matches).
-		if len(open) > 0 {
+		// Deliver this line to matches still collecting after-context. Entries
+		// that finish are emitted in match order; compaction keeps the scan
+		// O(context) rather than O(lines x matches).
+		if len(pending) > 0 {
 			v := asText()
 			k := 0
-			for i := range open {
-				if open[i].remaining == 0 {
+			for i := range pending {
+				pending[i].m.After = append(pending[i].m.After, Line{Number: number, Text: v})
+				pending[i].remaining--
+				if pending[i].remaining > 0 {
+					if k != i {
+						pending[k] = pending[i]
+					}
+					k++
 					continue
 				}
-				m := &res.Matches[open[i].idx]
-				m.After = append(m.After, Line{Number: number, Text: v})
-				open[i].remaining--
-				if open[i].remaining > 0 {
-					open[k] = open[i]
-					k++
+				if err := emit(pending[i].m); err != nil {
+					return stats, err
 				}
 			}
-			open = open[:k]
+			pending = pending[:k]
 		}
 
 		if opt.matchBytes(raw) {
-			res.MatchCount++
-			if opt.MaxMatches > 0 && len(res.Matches) >= opt.MaxMatches {
-				res.CapApplied = true
+			stats.MatchCount++
+			if opt.MaxMatches > 0 && stored >= opt.MaxMatches {
+				stats.CapApplied = true
 			} else {
-				res.Matches = append(res.Matches, Match{
+				stored++
+				m := Match{
 					Line:   number,
 					Text:   asText(),
 					Before: ring.snapshot(),
-				})
+				}
 				if ctx > 0 {
-					open = append(open, openMatch{idx: len(res.Matches) - 1, remaining: ctx})
+					pending = append(pending, openMatch{m: m, remaining: ctx})
+				} else if err := emit(m); err != nil {
+					return stats, err
 				}
 			}
 		}
 		if ctx > 0 {
-			ring.push(Line{Number: number, Text: asText()})
+			ring.pushBuf(number, raw)
 		}
 	}
-	return res, nil
+	// A match near EOF keeps whatever after-context the log actually had.
+	for i := range pending {
+		if err := emit(pending[i].m); err != nil {
+			return stats, err
+		}
+	}
+	return stats, nil
+}
+
+// StreamFilter scans r line by line and returns the result Filter produces for
+// the same content, while holding only the context window in memory. This is
+// what keeps inspection independent of log size.
+//
+// It retains every match, so callers that can render incrementally should use
+// StreamFilterFn instead: with no cap, a permissive pattern over a huge log would
+// otherwise grow the result set with the match count.
+func StreamFilter(r io.Reader, opt FilterOptions, maxLine int) (FilterResult, error) {
+	var res FilterResult
+	stats, err := StreamFilterFn(r, opt, maxLine, func(m Match) error {
+		res.Matches = append(res.Matches, m)
+		return nil
+	})
+	res.TotalLines = stats.TotalLines
+	res.MatchCount = stats.MatchCount
+	res.CapApplied = stats.CapApplied
+	res.TruncatedLines = stats.TruncatedLines
+	return res, err
 }
 
 // trimEqual reports whether trimming ASCII whitespace from text yields want,

@@ -294,6 +294,18 @@ func seedRun(t *testing.T, store *Store, repo github.Repo, runID int64, at time.
 	if err := writeJSON(filepath.Join(jobsDir, "1.json"), LogRecord{JobID: 1, RetrievedAt: at}); err != nil {
 		t.Fatal(err)
 	}
+	// Age is taken from the newest file as well as the cached metadata, and
+	// run.json is itself one of those files, so the seed must be internally
+	// consistent: a run seeded as old has old bytes everywhere.
+	for _, path := range []string{
+		filepath.Join(dir, "run.json"),
+		filepath.Join(jobsDir, "1.log"),
+		filepath.Join(jobsDir, "1.json"),
+	} {
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return dir
 }
 
@@ -315,6 +327,101 @@ func TestPruneRemovesRunsOlderThanMaxAge(t *testing.T) {
 	}
 	if _, err := os.Stat(fresh); err != nil {
 		t.Fatalf("fresh run was removed: %v", err)
+	}
+}
+
+// Retrieval writes logs after the run metadata was cached, so a run fetched
+// today must be dated by those bytes even though its metadata is old. Ageing by
+// CachedAt alone would evict freshly retrieved output.
+func TestPruneAgeUsesNewestLogBytes(t *testing.T) {
+	store := New(t.TempDir())
+	repo := testRepo()
+	dir := seedRun(t, store, repo, 1, time.Now().Add(-48*time.Hour), 64)
+	// A retrieval after the metadata was cached: the body is new, run.json is not.
+	now := time.Now()
+	if err := os.Chtimes(filepath.Join(dir, "jobs", "1.log"), now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := store.Prune(PruneOptions{MaxAge: 24 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Runs != 0 {
+		t.Fatalf("removed %d runs, want 0: the newest log is fresh", res.Runs)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("run with fresh log bytes was removed: %v", err)
+	}
+}
+
+// A killed retrieval leaves its staging file inside jobs/, not tmp/, so the
+// orphan sweep must reclaim it — while a file still being written (fresh mtime)
+// stays put.
+func TestPruneSweepsStaleStagingFilesInJobs(t *testing.T) {
+	store := New(t.TempDir())
+	repo := testRepo()
+	dir := seedRun(t, store, repo, 1, time.Now(), 64)
+	jobsDir := filepath.Join(dir, "jobs")
+	stale := filepath.Join(jobsDir, ".log-stale")
+	fresh := filepath.Join(jobsDir, ".log-fresh")
+	for _, path := range []string{stale, fresh} {
+		if err := os.WriteFile(path, []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-downloadTempRetention - time.Hour)
+	if err := os.Chtimes(stale, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := store.Prune(PruneOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Orphans != 1 {
+		t.Fatalf("swept %d orphans, want 1", res.Orphans)
+	}
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale staging file survived: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("a live staging file was removed: %v", err)
+	}
+}
+
+// Adding a log to an existing run leaves the index's run-directory membership
+// unchanged, so a snapshot that survives the write would make Info under-report
+// and Prune under-evict. Writes must invalidate it.
+func TestLogWriteInvalidatesIndex(t *testing.T) {
+	store := New(t.TempDir())
+	repo := testRepo()
+	seedRun(t, store, repo, 1, time.Now(), 64)
+	if _, err := store.Prune(PruneOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !fsutil.Exists(filepath.Join(store.Root, Version, indexName)) {
+		t.Fatal("prune did not write an index")
+	}
+	before, err := store.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	jobID := int64(2)
+	if err := os.WriteFile(store.LogPath(repo, 1, 1, jobID), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveLogRecord(repo, 1, 1, LogRecord{JobID: jobID, RetrievedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+
+	after, err := store.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Files <= before.Files || after.Bytes <= before.Bytes {
+		t.Fatalf("Info did not see the new log: before %+v, after %+v", before, after)
 	}
 }
 

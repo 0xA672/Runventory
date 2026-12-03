@@ -215,6 +215,12 @@ func stripControl(s string) string {
 	return b.String()
 }
 
+// OneLine makes a user-authored value safe for a single-line output field. Job
+// names come from workflow YAML, so log headers and `job:line:` prefixes use the
+// same sanitizer as the report layer: a newline in a name must not be able to
+// forge a header or a match line in captured output.
+func OneLine(s string) string { return oneLine(s) }
+
 // oneLine makes a value safe for a single-line report field or log header.
 func oneLine(s string) string {
 	s = strings.Join(strings.Fields(stripControl(s)), " ")

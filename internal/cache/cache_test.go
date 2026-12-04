@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -161,11 +163,11 @@ func TestSanitizeSegments(t *testing.T) {
 }
 
 func TestSanitizeHardening(t *testing.T) {
-	// Inputs that sanitize losslessly keep their plain form.
+	// Inputs that are already canonical keep their plain form.
 	unchanged := map[string]string{
 		"com0":  "com0", // only COM1-COM9 are reserved
-		"Owner": "owner",
 		"a-b_c": "a-b_c",
+		"owner": "owner",
 	}
 	for in, want := range unchanged {
 		if got := sanitize(in); got != want {
@@ -173,8 +175,9 @@ func TestSanitizeHardening(t *testing.T) {
 		}
 	}
 
-	// A lossy transform must stay injective: no two distinct inputs may map to
-	// one component, or the cache would serve one repo's data for another's.
+	// A non-canonical transform must stay injective: no two distinct inputs may
+	// map to one component, or the cache would serve one repo's data for
+	// another's.
 	lossy := []string{
 		"NUL", "NUL.txt", "con", "Com1", "lpt9", "repo.", "C:\\tmp", "a b",
 		"..", "", "my repo", "my_repo", "my.repo", "仓库", "仓库/",
@@ -196,13 +199,13 @@ func TestSanitizeHardening(t *testing.T) {
 	if got := sanitize("my repo"); got == "my_repo" {
 		t.Fatalf("a lossy name aliased a literal one: %q", got)
 	}
-	// Unicode letters and digits survive, so distinct names stay distinct
-	// without needing a digest at all.
-	if got := sanitize("仓库"); got != "仓库" {
-		t.Fatalf("sanitize(仓库) = %q, want it preserved", got)
+	// Non-ASCII names are not canonical, so they carry a digest suffix; the
+	// readable prefix is still the lowercased name.
+	if got := sanitize("仓库"); got == "仓库" || !strings.HasPrefix(got, "仓库-") {
+		t.Fatalf("sanitize(仓库) = %q, want the name plus a digest suffix", got)
 	}
-	if got := sanitize("Ünïcode"); got != "ünïcode" {
-		t.Fatalf("sanitize(Ünïcode) = %q, want %q", got, "ünïcode")
+	if got := sanitize("Ünïcode"); got == "ünïcode" || !strings.HasPrefix(got, "ünïcode-") {
+		t.Fatalf("sanitize(Ünïcode) = %q, want the lowercased name plus a digest suffix", got)
 	}
 
 	long := strings.Repeat("a", 300)
@@ -215,14 +218,49 @@ func TestSanitizeHardening(t *testing.T) {
 	}
 }
 
-// A user-supplied --repo must land on the same directory the API-canonicalised
-// name produced, or the cache silently misses.
-func TestRunDirIsCaseFolded(t *testing.T) {
+// Case folding is not injective (İ folds to i, the Kelvin sign to k), so a
+// mapping that lowercases and compares would let two distinct names share a
+// directory. Only an already-canonical name maps to itself; every other name
+// is bound to its digest, so these pairs must all stay apart.
+func TestSanitizeCollisionTable(t *testing.T) {
+	pairs := [][2]string{
+		{"i", "\u0130"}, // İ (U+0130) lowercases to i
+		{"k", "\u212a"}, // Kelvin sign (U+212A) lowercases to k
+		{"myrepo", "MyRepo"},
+		{"owner", "Owner"},
+		{"repo", "Repo"},
+		{"a-b", "A-B"},
+	}
+	for _, p := range pairs {
+		if sanitize(p[0]) == sanitize(p[1]) {
+			t.Fatalf("sanitize(%q) and sanitize(%q) both = %q", p[0], p[1], sanitize(p[0]))
+		}
+	}
+	// The canonical member of each pair keeps its plain form.
+	for _, name := range []string{"i", "k", "myrepo", "owner", "repo", "a-b"} {
+		if got := sanitize(name); got != name {
+			t.Fatalf("sanitize(%q) = %q, want the canonical name unchanged", name, got)
+		}
+	}
+}
+
+// Only a canonical (already lower-case) name maps to itself. A mixed-case name
+// is bound to its digest instead, so it can never alias the canonical entry:
+// case folding is not injective, and aliasing two distinct names into one
+// directory would serve one repository's runs and logs for another's. The cost
+// is a cache miss (one re-download) when --repo is spelled with different case
+// than the API canonicalised, never wrong data.
+func TestRunDirIsInjectiveAcrossCase(t *testing.T) {
 	store := New("/root")
 	lower := store.RunDir(github.Repo{Owner: "owner", Name: "repo"}, 1, 1)
 	mixed := store.RunDir(github.Repo{Owner: "Owner", Name: "Repo"}, 1, 1)
-	if lower != mixed {
-		t.Fatalf("case-folded dirs differ:\n%s\n%s", lower, mixed)
+	if lower == mixed {
+		t.Fatalf("case variants aliased one directory:\n%s\n%s", lower, mixed)
+	}
+	// The canonical spelling is stable and deterministic.
+	again := store.RunDir(github.Repo{Owner: "owner", Name: "repo"}, 1, 1)
+	if lower != again {
+		t.Fatalf("canonical dir is not deterministic:\n%s\n%s", lower, again)
 	}
 }
 
@@ -848,5 +886,233 @@ func TestRunETagRoundTrip(t *testing.T) {
 	}
 	if _, tag, _, err := store.LoadRunWithETag(repo, 5, 2); err != nil || tag != "" {
 		t.Fatalf("etag after plain SaveRun = %q err=%v", tag, err)
+	}
+}
+
+// serialTotals counts the regular files under root one directory entry at a
+// time, the way Info did before the walk was parallelised.
+func serialTotals(t *testing.T, root string) (files int, size int64) {
+	t.Helper()
+	err := filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode().IsRegular() {
+			files++
+			size += info.Size()
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files, size
+}
+
+// listRunDirs lists run directories in directory order without using runDirs,
+// so the expected order of a walk is established independently of the code
+// under test.
+func listRunDirs(t *testing.T, runsDir string) []string {
+	t.Helper()
+	owners, err := os.ReadDir(runsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dirs []string
+	for _, owner := range owners {
+		repos, err := os.ReadDir(filepath.Join(runsDir, owner.Name()))
+		if err != nil {
+			continue
+		}
+		for _, repo := range repos {
+			repoDir := filepath.Join(runsDir, owner.Name(), repo.Name())
+			runs, err := os.ReadDir(repoDir)
+			if err != nil {
+				continue
+			}
+			for _, run := range runs {
+				if run.IsDir() {
+					dirs = append(dirs, filepath.Join(repoDir, run.Name()))
+				}
+			}
+		}
+	}
+	return dirs
+}
+
+// TestConcurrentWalkMatchesSerial pins the contract the concurrent walk in
+// walkRuns and Info has to keep: many run directories across several owners and
+// repos, some holding an orphan body that must be swept, must produce exactly
+// what the serial walk produced — every run once, in directory order, with its
+// own size, file count and age, the orphans swept and counted, and nothing
+// skipped. A worker that wrote into another worker's slot would show up here
+// as a swapped path, size or age rather than as a wrong total.
+func TestConcurrentWalkMatchesSerial(t *testing.T) {
+	store := New(t.TempDir())
+	base := time.Now().Add(-72 * time.Hour).Truncate(time.Second)
+	seeded := map[string]time.Time{}
+	k := 0
+	for o := 0; o < 3; o++ {
+		for r := 0; r < 2; r++ {
+			repo := github.Repo{Owner: fmt.Sprintf("owner%d", o), Name: fmt.Sprintf("repo%d", r)}
+			for run := 1; run <= 12; run++ {
+				k++
+				at := base.Add(time.Duration(k) * time.Minute)
+				seedRun(t, store, repo, int64(run), at, 1000+137*run)
+				seeded[store.RunDir(repo, int64(run), 1)] = at
+			}
+		}
+	}
+	orphans := 0
+	for o := 0; o < 3; o++ {
+		for r := 0; r < 2; r++ {
+			repo := github.Repo{Owner: fmt.Sprintf("owner%d", o), Name: fmt.Sprintf("repo%d", r)}
+			path := filepath.Join(store.RunDir(repo, 1, 1), "jobs", "orphan.log")
+			if err := os.WriteFile(path, []byte("orphaned body"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(path, base, base); err != nil {
+				t.Fatal(err)
+			}
+			orphans++
+		}
+	}
+	runsDir := filepath.Join(store.Root, Version)
+
+	// Info first, while the orphans still exist: it must count them.
+	wantFiles, wantBytes := serialTotals(t, runsDir)
+	info, err := store.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Runs != len(seeded) || info.Files != wantFiles || info.Bytes != wantBytes || info.Errors != 0 {
+		t.Fatalf("Info = %+v, want runs %d files %d bytes %d errors 0", info, len(seeded), wantFiles, wantBytes)
+	}
+
+	owners, err := os.ReadDir(runsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scan pruneScan
+	runs, err := store.walkRuns(runsDir, owners, &scan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scan.orphans != orphans || scan.orphanBytes != int64(orphans*len("orphaned body")) || scan.skipped != 0 {
+		t.Fatalf("walk scan = %+v, want %d orphans / %d bytes / 0 skipped", scan, orphans, orphans*len("orphaned body"))
+	}
+	want := listRunDirs(t, runsDir)
+	if len(runs) != len(want) {
+		t.Fatalf("walk returned %d runs, want %d", len(runs), len(want))
+	}
+	for i, dir := range want {
+		files, size := serialTotals(t, dir)
+		if files != 3 {
+			t.Fatalf("%s holds %d files, want 3 (run.json, log, record)", dir, files)
+		}
+		got := runs[i]
+		if got.path != dir {
+			t.Fatalf("run %d: path %q, want %q", i, got.path, dir)
+		}
+		if got.files != files || got.size != size {
+			t.Fatalf("%s: files %d size %d, want %d/%d", dir, got.files, got.size, files, size)
+		}
+		if at := seeded[dir]; got.at.Sub(at).Abs() > time.Second {
+			t.Fatalf("%s: at %v, want %v", dir, got.at, at)
+		}
+	}
+
+	// The walk also feeds eviction: every run is older than the cap, so all of
+	// them must go, and the index written afterwards must be empty.
+	res, err := store.Prune(PruneOptions{MaxAge: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Runs != len(seeded) || res.Skipped != 0 {
+		t.Fatalf("Prune = %+v, want %d runs evicted and none skipped", res, len(seeded))
+	}
+	after, err := store.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Runs != 0 || after.Files != 0 || after.Bytes != 0 {
+		t.Fatalf("cache not empty after pruning every run: %+v", after)
+	}
+}
+
+// TestConcurrentWalkEvictsTheOldestRuns is the size-cap half: with runs of
+// distinct ages, the runs that survive a cap must be exactly the newest ones.
+// A walk that mixed up which directory held which age would evict the wrong
+// logs while still reporting plausible totals.
+func TestConcurrentWalkEvictsTheOldestRuns(t *testing.T) {
+	store := New(t.TempDir())
+	base := time.Now().Add(-48 * time.Hour).Truncate(time.Second)
+	type seededRun struct {
+		dir   string
+		at    time.Time
+		bytes int64
+	}
+	var all []seededRun
+	k := 0
+	for o := 0; o < 4; o++ {
+		repo := github.Repo{Owner: fmt.Sprintf("owner%d", o), Name: "repo"}
+		for run := 1; run <= 10; run++ {
+			k++
+			at := base.Add(time.Duration(k) * time.Minute)
+			seedRun(t, store, repo, int64(run), at, 500)
+			dir := store.RunDir(repo, int64(run), 1)
+			_, size := serialTotals(t, dir)
+			all = append(all, seededRun{dir: dir, at: at, bytes: size})
+		}
+	}
+	slices.SortFunc(all, func(a, b seededRun) int { return a.at.Compare(b.at) })
+	const evict = 12
+	var capBytes int64
+	for _, r := range all[:evict] {
+		capBytes += r.bytes
+	}
+	total := int64(0)
+	for _, r := range all {
+		total += r.bytes
+	}
+
+	res, err := store.Prune(PruneOptions{MaxBytes: total - capBytes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Runs != evict {
+		t.Fatalf("Prune evicted %d runs, want %d", res.Runs, evict)
+	}
+	// Prune rewrote the index from the walk, so Info now reads it instead of
+	// walking: it must still describe exactly what is on disk.
+	wantFiles, wantBytes := serialTotals(t, filepath.Join(store.Root, Version))
+	// The prune snapshot lives beside the run directories and is not part of
+	// the cache content Info reports, in either of its paths.
+	if idxInfo, err := os.Stat(store.indexPath()); err == nil {
+		wantFiles--
+		wantBytes -= idxInfo.Size()
+	} else {
+		t.Fatalf("prune did not write its index: %v", err)
+	}
+	info, err := store.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Runs != len(all)-evict || info.Files != wantFiles || info.Bytes != wantBytes || info.Errors != 0 {
+		t.Fatalf("Info after prune = %+v, want runs %d files %d bytes %d errors 0",
+			info, len(all)-evict, wantFiles, wantBytes)
+	}
+	for i, r := range all {
+		_, err := os.Stat(r.dir)
+		switch {
+		case i < evict && !errors.Is(err, os.ErrNotExist):
+			t.Fatalf("old run %d (%s, %v) survived: %v", i, r.dir, r.at, err)
+		case i >= evict && err != nil:
+			t.Fatalf("new run %d (%s, %v) was evicted: %v", i, r.dir, r.at, err)
+		}
 	}
 }

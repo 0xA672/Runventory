@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/0xA672/rnv/internal/cache"
 	"github.com/0xA672/rnv/internal/github"
+	"github.com/0xA672/rnv/internal/inspection"
 )
 
 func makeZip(t *testing.T, entries map[string]string) []byte {
@@ -517,4 +519,88 @@ func TestRefreshUsesBodyETag(t *testing.T) {
 	if len(sent) != 2 || sent[0] != "" || sent[1] != `"v1"` {
 		t.Fatalf("conditional headers = %#v", sent)
 	}
+}
+
+// A retrieved log must come back with a sparse line index that describes the
+// stored bytes, and the index must survive the cache round trip: a chunked
+// scan of a cached log uses it instead of re-reading the file.
+func TestFetchRecordsLineIndex(t *testing.T) {
+	// A log well past several index steps, with a line longer than one step so
+	// marks can share a boundary, and no trailing newline.
+	var b strings.Builder
+	for b.Len() < 3*inspection.LineIndexStep {
+		fmt.Fprintf(&b, "line %d of the job log\n", b.Len())
+		if b.Len() > inspection.LineIndexStep && b.Len() < 2*inspection.LineIndexStep {
+			b.WriteString(strings.Repeat("x", inspection.LineIndexStep+12345) + "\n")
+		}
+	}
+	content := strings.TrimSuffix(b.String(), "\n")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/jobs/21/logs") {
+			io.WriteString(w, content)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		io.WriteString(w, `{"message":"Not Found"}`)
+	}))
+	defer srv.Close()
+
+	c := github.NewClient("")
+	c.BaseURL = srv.URL
+	c.MaxRetries = 0
+	store := cache.New(t.TempDir())
+	repo := github.Repo{Owner: "o", Name: "r"}
+	run := github.Run{ID: 78, Attempt: 1}
+	jobs := []github.Job{{ID: 21, Name: "big", Status: "completed", Conclusion: "success"}}
+
+	check := func(jr JobResult, from string) {
+		t.Helper()
+		if len(jr.LineIndex) == 0 {
+			t.Fatalf("%s: no line index", from)
+		}
+		data := []byte(content)
+		if int64(len(data)) != jr.Bytes {
+			t.Fatalf("%s: bytes = %d, want %d", from, jr.Bytes, len(data))
+		}
+		prev := inspection.LineIndexEntry{Offset: 0, Line: 1}
+		for i, e := range jr.LineIndex {
+			if e.Offset <= prev.Offset || e.Line <= prev.Line || e.Offset >= jr.Bytes {
+				t.Fatalf("%s: entry %d = %+v is not strictly increasing inside the file (prev %+v)", from, i, e, prev)
+			}
+			if data[e.Offset-1] != '\n' {
+				t.Fatalf("%s: entry %d offset %d is not a line start", from, i, e.Offset)
+			}
+			if want := int64(bytes.Count(data[:e.Offset], []byte{'\n'})) + 1; e.Line != want {
+				t.Fatalf("%s: entry %d line = %d, want %d", from, i, e.Line, want)
+			}
+			prev = e
+		}
+		// The line count the record reports must agree with the index's view.
+		if want := int64(bytes.Count(data, []byte{'\n'})) + 1; int64(jr.Lines) != want {
+			t.Fatalf("%s: lines = %d, want %d", from, jr.Lines, want)
+		}
+	}
+
+	res, err := Fetch(context.Background(), c, store, repo, run, jobs, Options{Concurrency: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(res.Jobs[0], "fresh download")
+
+	rec, ok, err := store.LoadLogRecord(repo, run.ID, run.Attempt, 21)
+	if err != nil || !ok {
+		t.Fatalf("load record: ok=%v err=%v", ok, err)
+	}
+	if len(rec.LineIndex) != len(res.Jobs[0].LineIndex) {
+		t.Fatalf("record has %d entries, result has %d", len(rec.LineIndex), len(res.Jobs[0].LineIndex))
+	}
+
+	res2, err := Fetch(context.Background(), c, store, repo, run, jobs, Options{Concurrency: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res2.Jobs[0].FromCache {
+		t.Fatal("expected a cache hit")
+	}
+	check(res2.Jobs[0], "cache hit")
 }

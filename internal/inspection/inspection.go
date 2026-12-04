@@ -4,6 +4,7 @@ package inspection
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"regexp"
@@ -39,10 +40,15 @@ func SplitLines(content []byte) []Line {
 
 // FilterOptions controls a text search.
 type FilterOptions struct {
+	// Pattern is the matcher. When Literal is also set, Literal is the matcher
+	// and Pattern is ignored, so the two must mean the same thing.
 	Pattern *regexp.Regexp
-	// Literal, when set, is a metacharacter-free pattern that matches exactly
-	// what Pattern matches. Callers may set it alongside Pattern; a plain byte
-	// search is several times faster per line than the regexp engine.
+	// Literal, when non-empty, is THE matcher: it must match exactly the lines
+	// Pattern matches, and Pattern is then ignored. A plain byte search is
+	// several times faster per line than the regexp engine, which is why
+	// callers set it alongside Pattern. withPrefilter verifies the equivalence
+	// (Pattern must be the quoted form of Literal) and drops a Literal that is
+	// not what Pattern means, rather than trusting it.
 	Literal []byte
 	// Context is the number of lines kept before and after each match.
 	Context int
@@ -79,10 +85,30 @@ type FilterOptions struct {
 const maxAlternationLiterals = 32
 
 // maxAutomatonNeedleBytes bounds the total literal bytes an automaton is built
-// for. The transition table costs 512 bytes per state, so a few kilobytes of
-// needles is the point where reusing per-literal byte searches wins; past it the
-// loop stays and no large table is allocated per scan.
-const maxAutomatonNeedleBytes = 4 << 10
+// for. The transition table costs 512 bytes per state and the build about 18µs
+// per state, while the per-literal loop it replaces costs roughly 2µs per
+// 100-byte line for 32 literals drawn from the log's own alphabet. Measured on
+// 100-byte lines, 32 literals: the automaton pays for its build after ~1k
+// lines at 128 bytes of needles, ~4k at 512 and ~11k at 1 KiB, while 4 KiB
+// costs a 2 MiB table and a ~70ms build. 1 KiB is the point where the loop
+// wins for anything but a very large log; past it no table is allocated.
+const maxAutomatonNeedleBytes = 1 << 10
+
+// ctxCheckInterval is how many lines a scan processes between context checks.
+// Checking every line is not free: a cancelable context's Err takes a lock, so
+// the check is amortized over 256 lines. That is far below the point where a
+// Ctrl-C would be noticed and a small fraction of one line's matching cost.
+const ctxCheckInterval = 256
+
+// ctxDone reports ctx's error at most once every ctxCheckInterval lines. n is
+// the 1-based number of the line just read; callers also check ctx once before
+// the first read, so an already-cancelled scan does no work.
+func ctxDone(ctx context.Context, n int) error {
+	if n&(ctxCheckInterval-1) == 0 {
+		return ctx.Err()
+	}
+	return nil
+}
 
 // withPrefilter derives the cheap matchers once per search rather than once per
 // line.
@@ -100,6 +126,17 @@ func (opt FilterOptions) withPrefilter() FilterOptions {
 		// caller's mistake into a silent full dump. FilterOptions is exported,
 		// so this is normalized here as well as checked at the match sites.
 		opt.Literal = nil
+	}
+	if opt.Literal != nil && opt.Pattern != nil {
+		// Literal overrides Pattern, so it must be what Pattern means. The
+		// sound check is that Pattern is exactly the quoted form of Literal:
+		// then the regexp matches Literal as plain text, which is what the
+		// byte search does. Anything else (a literal that is merely the
+		// pattern's prefix, or one branch of an alternation) is not
+		// equivalent, so drop it and let the engine decide.
+		if opt.Pattern.String() != regexp.QuoteMeta(string(opt.Literal)) {
+			opt.Literal = nil
+		}
 	}
 	if opt.Literal != nil {
 		// The decoded path needs a string form of a plain literal too. It is
@@ -167,15 +204,72 @@ func alternationLiterals(re *regexp.Regexp) [][]byte {
 // when the pattern guarantees none. regexp documents LiteralPrefix as a string
 // that must begin any match, so a line that does not contain it cannot match;
 // scanning for it with bytes.Contains is vectorised and keeps the regexp engine
-// off the overwhelming majority of lines in a large log. An empty prefix (an
-// alternation of literals, an anchor, a leading class) yields nil and falls back
-// to the engine, which is the only sound behaviour.
+// off the overwhelming majority of lines in a large log.
+//
+// LiteralPrefix is empty for a pattern that begins with an assertion (^step):
+// the compiled program starts with the zero-width anchor, not with a rune. An
+// assertion contributes no text, so skipping leading assertions and taking the
+// first text-bearing element keeps the guarantee. Everything else that pins no
+// byte sequence (an alternation of literals, a leading class, a case-folded
+// literal, an optional element) yields nil and falls back to the engine, which
+// is the only sound behaviour.
 func literalPrefix(re *regexp.Regexp) []byte {
-	prefix, _ := re.LiteralPrefix()
-	if prefix == "" {
+	if prefix, _ := re.LiteralPrefix(); prefix != "" {
+		return []byte(prefix)
+	}
+	// Parse with the flags regexp.Compile uses, so the tree is the one the
+	// engine compiled. A compiled regexp cannot fail to parse; nil keeps the
+	// result sound if that ever changes.
+	parsed, err := syntax.Parse(re.String(), syntax.Perl)
+	if err != nil {
 		return nil
 	}
-	return []byte(prefix)
+	return firstLiteral(parsed)
+}
+
+// firstLiteral returns a literal that every match of re must contain: the
+// required literal of its first text-bearing element. It is nil for anything
+// whose matched text is not pinned to a byte sequence.
+func firstLiteral(re *syntax.Regexp) []byte {
+	switch re.Op {
+	case syntax.OpLiteral:
+		if re.Flags&syntax.FoldCase != 0 {
+			// (?i) can match a different byte sequence than the literal.
+			return nil
+		}
+		return []byte(string(re.Rune))
+	case syntax.OpCapture:
+		return firstLiteral(re.Sub[0])
+	case syntax.OpConcat:
+		for _, sub := range re.Sub {
+			if isZeroWidth(sub.Op) {
+				continue
+			}
+			// A concat's pieces are contiguous, so whatever the first
+			// text-bearing piece must contain, the whole match contains.
+			return firstLiteral(sub)
+		}
+		return nil
+	case syntax.OpPlus:
+		return firstLiteral(re.Sub[0])
+	case syntax.OpRepeat:
+		if re.Min >= 1 {
+			return firstLiteral(re.Sub[0])
+		}
+	}
+	return nil
+}
+
+// isZeroWidth reports whether an operator matches the empty string only, and
+// so contributes no text a literal could be required from.
+func isZeroWidth(op syntax.Op) bool {
+	switch op {
+	case syntax.OpEmptyMatch, syntax.OpBeginLine, syntax.OpEndLine,
+		syntax.OpBeginText, syntax.OpEndText,
+		syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+		return true
+	}
+	return false
 }
 
 // matchBytes reports whether a raw line matches the filter. With neither
@@ -213,6 +307,8 @@ func (opt FilterOptions) matchText(text string) bool {
 			return bytes.Contains([]byte(text), opt.Literal)
 		}
 		return strings.Contains(text, opt.literalStr)
+	case opt.literalSet != nil:
+		return opt.literalSet.MatchString(text)
 	case opt.literalStrs != nil:
 		for _, literal := range opt.literalStrs {
 			if strings.Contains(text, literal) {
@@ -253,14 +349,24 @@ type FilterResult struct {
 
 // Filter finds lines matching opt.Pattern. Without a pattern every line is
 // reported as a match so callers can reuse the same rendering path.
-func Filter(lines []Line, opt FilterOptions) FilterResult {
+//
+// ctx must not be nil. A cancelled scan returns the matches found so far
+// together with ctx.Err(), so a caller can never mistake a partial result for a
+// complete one.
+func Filter(ctx context.Context, lines []Line, opt FilterOptions) (FilterResult, error) {
 	opt = opt.withPrefilter()
 	res := FilterResult{TotalLines: len(lines)}
-	ctx := opt.Context
-	if ctx < 0 {
-		ctx = 0
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	window := opt.Context
+	if window < 0 {
+		window = 0
 	}
 	for i, ln := range lines {
+		if err := ctxDone(ctx, i+1); err != nil {
+			return res, err
+		}
 		if !opt.matchText(ln.Text) {
 			continue
 		}
@@ -269,11 +375,11 @@ func Filter(lines []Line, opt FilterOptions) FilterResult {
 			res.CapApplied = true
 			continue
 		}
-		from := i - ctx
+		from := i - window
 		if from < 0 {
 			from = 0
 		}
-		to := i + ctx
+		to := i + window
 		if to > len(lines)-1 {
 			to = len(lines) - 1
 		}
@@ -282,7 +388,7 @@ func Filter(lines []Line, opt FilterOptions) FilterResult {
 		m.After = append(m.After, lines[i+1:to+1]...)
 		res.Matches = append(res.Matches, m)
 	}
-	return res
+	return res, nil
 }
 
 // Finding is a heuristically detected error line.
@@ -335,23 +441,30 @@ var patterns = []pattern{
 // Redundant needles are folded into the shorter one that subsumes them
 // ("::error", "npm err" and "error" are all covered by "err"; "timeout" and
 // "timed out" by "time"), which keeps the automaton small.
+//
+// A needle for a (?i) pattern must avoid the letters s and k: Go's (?i) is
+// Unicode case folding, so ſ (U+017F) folds to s and the Kelvin sign (U+212A)
+// folds to k, but the gate folds ASCII only. A needle starting with s or k
+// would be byte-absent from a line the pattern matches (for example
+// "ſegmentation fault"), and the gate would suppress a real finding. Every
+// (?i)-pattern needle below is chosen from letters whose fold orbit is
+// ASCII-only; TestGateNeverSuppressesFoldVariants proves it.
 var gateNeedles = [][]byte{
 	[]byte("err"), // github-command, github-annotation, rust-diagnostic,
 	//                          compiler-error, error-line, npm-error, dotnet-error
-	[]byte("fail"),         // go-test-failure, go-test-package, assertion
-	[]byte("pani"),         // go-panic (panic:)
-	[]byte(".go:"),         // go-build
-	[]byte("assert"),       // assertion
-	[]byte("exited"),       // nonzero-exit
-	[]byte("terminated"),   // nonzero-exit
-	[]byte("***"),          // make-error
-	[]byte("cmake"),        // cmake-error
-	[]byte("exception"),    // java-exception
-	[]byte("caused"),       // java-exception
-	[]byte("segmentation"), // segfault
-	[]byte("core dump"),    // segfault
-	[]byte("time"),         // timeout, and "timed out"
-	[]byte("process"),      // process-exit ("process completed with exit code")
+	[]byte("fail"),       // go-test-failure, go-test-package, assertion ("failed")
+	[]byte("pani"),       // go-panic (panic:)
+	[]byte(".go:"),       // go-build
+	[]byte("exited"),     // nonzero-exit
+	[]byte("terminated"), // nonzero-exit
+	[]byte("***"),        // make-error
+	[]byte("cmake"),      // cmake-error
+	[]byte("exception"),  // java-exception
+	[]byte("caused"),     // java-exception
+	[]byte("egment"),     // segfault ("segmentation fault")
+	[]byte("core dump"),  // segfault
+	[]byte("time"),       // timeout, and "timed out"
+	[]byte("completed"),  // process-exit ("process completed with exit code")
 }
 
 // asciiFold maps every byte to its ASCII lower-case form. Bytes outside A-Z map
@@ -379,6 +492,10 @@ var asciiFold = func() (t [256]byte) {
 type automaton struct {
 	next  []uint16
 	match []bool
+	// ids[state] has bit i set when needle i ends at that state, directly or
+	// through a failure link. It lets a scan learn which needles a line
+	// contains, not only whether it contains any.
+	ids []uint32
 }
 
 const gateWidth = 256
@@ -411,8 +528,15 @@ func buildAutomaton(needles [][]byte, fold bool) *automaton {
 		}
 		return uint16(len(rows) - 1)
 	}
+	if len(needles) > 32 {
+		// One bit per needle in a uint32: both callers (the gate and the
+		// alternation prefilter, capped by maxAlternationLiterals) stay under
+		// this, so exceeding it is a programming error rather than an input.
+		panic("inspection: more automaton needles than id bits")
+	}
 	final := []bool{false}
-	for _, needle := range needles {
+	ids := []uint32{0}
+	for i, needle := range needles {
 		state := uint16(0)
 		for _, c := range needle {
 			b := foldByte(c)
@@ -421,10 +545,12 @@ func buildAutomaton(needles [][]byte, fold bool) *automaton {
 				nxt = newState()
 				rows[state][b] = nxt
 				final = append(final, false)
+				ids = append(ids, 0)
 			}
 			state = nxt
 		}
 		final[state] = true
+		ids[state] |= 1 << uint(i)
 	}
 
 	// Breadth-first failure links. gotoFn resolves a (state, folded byte) pair
@@ -459,6 +585,7 @@ func buildAutomaton(needles [][]byte, fold bool) *automaton {
 		if final[fail[state]] {
 			final[state] = true
 		}
+		ids[state] |= ids[fail[state]]
 		for b := byte(0); ; b++ {
 			if nxt, ok := rows[state][b]; ok {
 				fail[nxt] = gotoFn(fail[state], b)
@@ -478,7 +605,7 @@ func buildAutomaton(needles [][]byte, fold bool) *automaton {
 			next[base+c] = gotoFn(uint16(state), foldByte(byte(c)))
 		}
 	}
-	return &automaton{next: next, match: final}
+	return &automaton{next: next, match: final, ids: ids}
 }
 
 // Match reports whether line contains any needle, comparing bytes as the
@@ -495,6 +622,34 @@ func (a *automaton) Match(line []byte) bool {
 	return false
 }
 
+// MatchString is Match for an already-decoded line, with no allocation and no
+// conversion: it scans the string's bytes exactly as Match scans a byte slice.
+func (a *automaton) MatchString(s string) bool {
+	next, match := a.next, a.match
+	state := 0
+	for i := 0; i < len(s); i++ {
+		state = int(next[state<<8|int(s[i])])
+		if match[state] {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchIDs returns the set of needles line contains, as a bit mask: bit i is
+// set when needle i ends anywhere in the line. The scan runs to the end of the
+// line, because a later needle may matter even once an earlier one matched.
+func (a *automaton) MatchIDs(line []byte) uint32 {
+	next, ids := a.next, a.ids
+	state := 0
+	var hit uint32
+	for _, c := range line {
+		state = int(next[state<<8|int(c)])
+		hit |= ids[state]
+	}
+	return hit
+}
+
 var (
 	gateOnce sync.Once
 	gate     *automaton
@@ -502,16 +657,121 @@ var (
 
 // needsPatterns reports whether line could match at least one pattern. It is a
 // conservative prefilter: false means no pattern can match.
-func needsPatterns(line []byte) bool {
+func needsPatterns(line []byte) bool { return gateMask(line) != 0 }
+
+// allNeedles is the mask that excludes nothing. A pattern with no literal a
+// needle can be credited to gets it, so it runs whenever the gate passes at all.
+const allNeedles = ^uint32(0)
+
+// gateMask returns the set of gate needles line contains. It is zero only when
+// no pattern can match; otherwise a pattern whose required-needle mask does not
+// intersect it can still be skipped, so the gate selects which patterns run and
+// not only whether any does.
+func gateMask(line []byte) uint32 {
 	// pytest-failure is anchored (`^E\s{2,}\S`), which a substring gate cannot
 	// express; its leading bytes are cheap to test directly.
 	if len(line) > 2 && line[0] == 'E' && isSpaceByte(line[1]) && isSpaceByte(line[2]) {
-		return true
+		return allNeedles
 	}
 	gateOnce.Do(func() { gate = buildGateAutomaton(gateNeedles) })
-	return gate.Match(line)
+	return gate.MatchIDs(line)
 }
 
+var (
+	patternMaskOnce sync.Once
+	patternMasks    []uint32
+)
+
+// initPatternMasks derives, for every pattern, the needles a line must contain
+// for the pattern to have any chance of matching. A pattern whose mask does not
+// intersect the line's needle set is skipped without running its regexp.
+func initPatternMasks() {
+	masks := make([]uint32, len(patterns))
+	for i, p := range patterns {
+		masks[i] = allNeedles
+		tree, err := syntax.Parse(p.re.String(), syntax.Perl)
+		if err != nil {
+			continue
+		}
+		if m := requiredNeedleMask(tree, gateNeedles); m != 0 {
+			masks[i] = m
+		}
+	}
+	patternMasks = masks
+}
+
+// requiredNeedleMask returns the needles that every match of re must contain
+// (compared ASCII case-insensitively, as the gate does), or 0 when the pattern
+// pins no such literal.
+//
+// The derivation is structural, from the parsed regexp, so it cannot drift from
+// the pattern the way a hand-written table can:
+//   - a literal is required text, and a case-folded literal is still found by
+//     the gate because it folds ASCII — except that Go's (?i) also folds ſ and
+//     the Kelvin sign, so a needle containing s or k is never credited to a
+//     folded literal;
+//   - a concat contains every element's text, so the union of its elements'
+//     needles is required;
+//   - an alternation needs one branch to match, so the union of the branch
+//     needles is required — unless a branch pins nothing, in which case the
+//     whole pattern is unrestricted.
+func requiredNeedleMask(re *syntax.Regexp, needles [][]byte) uint32 {
+	switch re.Op {
+	case syntax.OpLiteral:
+		folded := re.Flags&syntax.FoldCase != 0
+		lit := asciiLower(string(re.Rune))
+		var m uint32
+		for i, needle := range needles {
+			if folded && bytes.ContainsAny(needle, "sk") {
+				continue
+			}
+			if strings.Contains(lit, asciiLower(string(needle))) {
+				m |= 1 << uint(i)
+			}
+		}
+		return m
+	case syntax.OpCapture:
+		return requiredNeedleMask(re.Sub[0], needles)
+	case syntax.OpConcat:
+		var m uint32
+		for _, sub := range re.Sub {
+			m |= requiredNeedleMask(sub, needles)
+		}
+		return m
+	case syntax.OpAlternate:
+		var m uint32
+		for _, sub := range re.Sub {
+			sub := requiredNeedleMask(sub, needles)
+			if sub == 0 {
+				return 0
+			}
+			m |= sub
+		}
+		return m
+	case syntax.OpPlus:
+		return requiredNeedleMask(re.Sub[0], needles)
+	case syntax.OpRepeat:
+		if re.Min >= 1 {
+			return requiredNeedleMask(re.Sub[0], needles)
+		}
+	}
+	return 0
+}
+
+// asciiLower lower-cases the ASCII letters of s and leaves every other byte
+// alone, which is exactly what the gate's folding sees.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i := range b {
+		b[i] = asciiFold[b[i]]
+	}
+	return string(b)
+}
+
+// isSpaceByte reports ASCII whitespace. It includes \v, which Go's \s does
+// not, so the pytest gate (which uses it) is conservative: it may let a line
+// through that the pattern would reject, never the reverse. Do not "tidy" it
+// to match \s, or the gate could become a false negative.
 func isSpaceByte(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r'
 }
@@ -521,12 +781,8 @@ func isSpaceByte(c byte) bool {
 //
 // It is the in-memory form of StreamErrors and exists for callers that already
 // hold the content; report building streams instead.
-func ExtractErrors(content []byte, max int) []Finding {
-	out, err := StreamErrors(bytes.NewReader(content), max, DefaultMaxLineBytes)
-	if err != nil {
-		return nil
-	}
-	return out
+func ExtractErrors(ctx context.Context, content []byte, max int) ([]Finding, error) {
+	return StreamErrors(ctx, bytes.NewReader(content), max, DefaultMaxLineBytes)
 }
 
 // DefaultMaxLineBytes bounds how much of a single line is held in memory while
@@ -709,14 +965,25 @@ type openMatch struct {
 //
 // Unlike StreamFilter this does not count or keep anything, so a caller that
 // only needs the first N lines reads no further than the line after the Nth.
-func EachLine(r io.Reader, maxLine int, fn func(line []byte, truncated bool) bool) error {
+//
+// ctx must not be nil; it is checked every ctxCheckInterval lines and the
+// scan returns ctx.Err() when it is cancelled.
+func EachLine(ctx context.Context, r io.Reader, maxLine int, fn func(line []byte, truncated bool) bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	sc := newLineScanner(r, maxLine)
+	n := 0
 	for {
 		line, truncated, err := sc.nextBytes()
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
 		if err != nil {
+			return err
+		}
+		n++
+		if err := ctxDone(ctx, n); err != nil {
 			return err
 		}
 		if !fn(line, truncated) {
@@ -743,12 +1010,15 @@ type FilterStats struct {
 // (`job:line:`), so a pattern relying on embedded newlines will not match.
 // Returning an error from emit stops the scan and returns it with the counts
 // accumulated so far.
-func StreamFilterFn(r io.Reader, opt FilterOptions, maxLine int, emit func(Match) error) (FilterStats, error) {
+func StreamFilterFn(ctx context.Context, r io.Reader, opt FilterOptions, maxLine int, emit func(Match) error) (FilterStats, error) {
 	opt = opt.withPrefilter()
 	var stats FilterStats
-	ctx := opt.Context
-	if ctx < 0 {
-		ctx = 0
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
+	window := opt.Context
+	if window < 0 {
+		window = 0
 	}
 	sc := newLineScanner(r, maxLine)
 	var (
@@ -756,7 +1026,12 @@ func StreamFilterFn(r io.Reader, opt FilterOptions, maxLine int, emit func(Match
 		pending []openMatch
 		stored  int
 	)
-	ring.reset(ctx)
+	ring.reset(window)
+	if window > 0 {
+		// Matches closer together than the context window are open at once, so
+		// the slice is sized for that up front instead of growing per match.
+		pending = make([]openMatch, 0, window)
+	}
 
 	for {
 		raw, truncated, err := sc.nextBytes()
@@ -771,6 +1046,9 @@ func StreamFilterFn(r io.Reader, opt FilterOptions, maxLine int, emit func(Match
 			stats.TruncatedLines++
 		}
 		number := stats.TotalLines
+		if err := ctxDone(ctx, number); err != nil {
+			return stats, err
+		}
 
 		// A line is converted from bytes to a string at most once, and only
 		// when the match being emitted or collected needs it. Context lines stay
@@ -821,14 +1099,14 @@ func StreamFilterFn(r io.Reader, opt FilterOptions, maxLine int, emit func(Match
 					Text:   asText(),
 					Before: ring.snapshot(),
 				}
-				if ctx > 0 {
-					pending = append(pending, openMatch{m: m, remaining: ctx})
+				if window > 0 {
+					pending = append(pending, openMatch{m: m, remaining: window})
 				} else if err := emit(m); err != nil {
 					return stats, err
 				}
 			}
 		}
-		if ctx > 0 {
+		if window > 0 {
 			ring.pushBuf(number, raw)
 		}
 	}
@@ -848,9 +1126,9 @@ func StreamFilterFn(r io.Reader, opt FilterOptions, maxLine int, emit func(Match
 // It retains every match, so callers that can render incrementally should use
 // StreamFilterFn instead: with no cap, a permissive pattern over a huge log would
 // otherwise grow the result set with the match count.
-func StreamFilter(r io.Reader, opt FilterOptions, maxLine int) (FilterResult, error) {
+func StreamFilter(ctx context.Context, r io.Reader, opt FilterOptions, maxLine int) (FilterResult, error) {
 	var res FilterResult
-	stats, err := StreamFilterFn(r, opt, maxLine, func(m Match) error {
+	stats, err := StreamFilterFn(ctx, r, opt, maxLine, func(m Match) error {
 		res.Matches = append(res.Matches, m)
 		return nil
 	})
@@ -920,12 +1198,18 @@ func trimEqual(want string, text []byte) bool {
 //
 // The scan is byte-oriented and gated: a line that cannot contain any pattern
 // costs one pass of a short substring search instead of twenty regular
-// expression evaluations, and a line that matches is converted to a string only
-// once, when a finding is recorded.
-func StreamErrors(r io.Reader, max, maxLine int) ([]Finding, error) {
+// expression evaluations, a line that can only contain some of them runs only
+// those, and a line that matches is converted to a string only once, when a
+// finding is recorded.
+func StreamErrors(ctx context.Context, r io.Reader, max, maxLine int) ([]Finding, error) {
 	if max <= 0 {
 		max = 200
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	patternMaskOnce.Do(initPatternMasks)
+	masks := patternMasks
 	sc := newLineScanner(r, maxLine)
 	var out []Finding
 	line := 0
@@ -938,10 +1222,21 @@ func StreamErrors(r io.Reader, max, maxLine int) ([]Finding, error) {
 			return out, err
 		}
 		line++
-		if !needsPatterns(text) {
+		if err := ctxDone(ctx, line); err != nil {
+			return out, err
+		}
+		// One pass of the automaton yields the needles present, and each pattern
+		// only runs when one of the needles it requires is among them. Most CI
+		// lines contain none and cost a single short scan; a line containing
+		// "time" runs one regexp, not twenty.
+		hit := gateMask(text)
+		if hit == 0 {
 			continue
 		}
-		for _, p := range patterns {
+		for i, p := range patterns {
+			if hit&masks[i] == 0 {
+				continue
+			}
 			if !p.re.Match(text) {
 				continue
 			}
@@ -968,6 +1263,14 @@ const tailChunk = 64 << 10
 //
 // Line numbers are relative to the returned window; callers that need absolute
 // positions must count from the start.
+//
+// Every returned line is at most maxLine bytes, whichever path produced it: the
+// backward path truncates each collected line, and the forward-scan fallback
+// (tailByScan) bounds the scanner the same way. The fallback exists only
+// because a line that spans a chunk boundary and exceeds maxLine cannot be held
+// whole by the backward path, which would have to buffer it to find its start;
+// scanning forward bounds it instead. The two paths therefore agree on the
+// returned text, not just on the length.
 func TailLines(r io.ReadSeeker, n, maxLine int) ([]Line, error) {
 	if n <= 0 {
 		return nil, nil

@@ -2,12 +2,26 @@ package inspection
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"math/rand"
 	"regexp"
+	"regexp/syntax"
 	"strings"
 	"testing"
+	"unicode"
 )
+
+// hasNonASCIIFold reports whether r's simple-fold orbit contains a non-ASCII
+// rune, which is what makes an ASCII-only gate unsound for it.
+func hasNonASCIIFold(r rune) bool {
+	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+		if f >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
 
 // gateWitness produces a line that the pattern matches. The gate is only
 // allowed to skip a line when no pattern would have matched it, so every
@@ -73,6 +87,67 @@ func TestGateNeverSuppressesAMatch(t *testing.T) {
 	}
 }
 
+// gateFoldVariants returns every string obtained by replacing any subset of the
+// runes of line that have a non-ASCII simple-fold orbit member with any member
+// of that orbit (s/S/ſ, k/K/K), so a test follows the engine's real folding
+// rather than a hand-picked substitution. Other runes are kept as written.
+func gateFoldVariants(line string) []string {
+	out := []string{""}
+	for _, r := range line {
+		set := []rune{r}
+		if hasNonASCIIFold(r) {
+			set = set[:0]
+			seen := map[rune]bool{}
+			for f := r; !seen[f]; f = unicode.SimpleFold(f) {
+				seen[f] = true
+				set = append(set, f)
+			}
+		}
+		var next []string
+		for _, prefix := range out {
+			for _, c := range set {
+				next = append(next, prefix+string(c))
+			}
+		}
+		out = next
+	}
+	return out
+}
+
+// Go's (?i) is Unicode case folding: ſ (U+017F) folds to s and the Kelvin
+// sign (U+212A) folds to k, but the gate folds ASCII only. A needle for a
+// (?i) pattern that contains s or k would be byte-absent from a line the
+// pattern matches, and the gate would suppress a real finding. These variants
+// prove the gate still lets such lines through.
+func TestGateNeverSuppressesFoldVariants(t *testing.T) {
+	for _, p := range patterns {
+		for _, line := range gateWitnesses()[p.kind] {
+			for _, v := range gateFoldVariants(line) {
+				if !p.re.MatchString(v) {
+					continue // a case-sensitive pattern rightly rejects the variant
+				}
+				if !needsPatterns([]byte(v)) {
+					t.Fatalf("gate suppressed fold variant %q, which pattern %q matches", v, p.kind)
+				}
+				got, err := StreamErrors(context.Background(), strings.NewReader(v+"\n"), 10, DefaultMaxLineBytes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(got) != 1 {
+					t.Fatalf("StreamErrors found %d findings for %q, want 1", len(got), v)
+				}
+			}
+		}
+	}
+	// The two concrete cases: a leading ſ defeats a "segmentation" needle and a
+	// ſ inside "process" defeats a "process" needle.
+	for _, line := range []string{"ſegmentation fault", "proceſs completed with exit code 1"} {
+		if !needsPatterns([]byte(line)) {
+			t.Fatalf("gate suppressed %q", line)
+		}
+	}
+}
+
 // Property test: on randomly generated content, extraction with the gate must
 // produce exactly the findings a gate-free scan produces.
 func TestStreamErrorsGateIsTransparent(t *testing.T) {
@@ -95,7 +170,7 @@ func TestStreamErrorsGateIsTransparent(t *testing.T) {
 			b.WriteByte('\n')
 		}
 		content := b.String()
-		got, err := StreamErrors(strings.NewReader(content), 0, DefaultMaxLineBytes)
+		got, err := StreamErrors(context.Background(), strings.NewReader(content), 0, DefaultMaxLineBytes)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -239,14 +314,162 @@ func TestGateNeverSuppressesAnyMatch(t *testing.T) {
 			return out
 		}
 	}
+	patternMaskOnce.Do(initPatternMasks)
 	for iter := 0; iter < 200000; iter++ {
 		line := gen()
-		if needsPatterns(line) {
+		hit := gateMask(line)
+		for i, p := range patterns {
+			if !p.re.Match(line) {
+				continue
+			}
+			if hit == 0 {
+				t.Fatalf("gate suppressed a match: pattern %q matched %q", p.kind, line)
+			}
+			if hit&patternMasks[i] == 0 {
+				t.Fatalf("pattern %q matched %q but none of its required needles is present", p.kind, line)
+			}
+		}
+	}
+	// The same must hold for every Unicode fold variant of every witness, which
+	// is where an ASCII-only needle set is most likely to be wrong.
+	for _, p := range patterns {
+		for _, w := range gateWitnesses()[p.kind] {
+			for _, v := range gateFoldVariants(w) {
+				if !p.re.MatchString(v) {
+					continue
+				}
+				if gateMask([]byte(v))&patternMasks[indexOfKind(t, p.kind)] == 0 {
+					t.Fatalf("pattern %q matched fold variant %q but its required needles are absent", p.kind, v)
+				}
+			}
+		}
+	}
+}
+
+// needleBit returns the gate mask bit of one needle.
+func needleBit(t *testing.T, needle string) uint32 {
+	t.Helper()
+	for i, n := range gateNeedles {
+		if string(n) == needle {
+			return 1 << uint(i)
+		}
+	}
+	t.Fatalf("needle %q is not in gateNeedles", needle)
+	return 0
+}
+
+// The per-pattern masks are what lets a gated line run a few regexps instead of
+// twenty. Each must be a necessary condition: a pattern may only be skipped
+// when none of its required needles is present.
+func TestPatternMasksAreNecessary(t *testing.T) {
+	patternMaskOnce.Do(initPatternMasks)
+	cases := map[string]uint32{
+		// One needle decides it.
+		"timeout":      needleBit(t, "time"),
+		"make-error":   needleBit(t, "***"),
+		"process-exit": needleBit(t, "completed"),
+		"go-build":     needleBit(t, ".go:"),
+		// Every branch of the alternation contributes.
+		"nonzero-exit": needleBit(t, "exited") | needleBit(t, "terminated"),
+		"segfault":     needleBit(t, "egment") | needleBit(t, "core dump"),
+		"go-panic":     needleBit(t, "pani") | needleBit(t, "err"),
+		"assertion":    needleBit(t, "err") | needleBit(t, "fail"),
+		// An anchored shape no needle can express: unrestricted.
+		"pytest-failure": allNeedles,
+	}
+	for _, p := range patterns {
+		want, ok := cases[p.kind]
+		if !ok {
 			continue
 		}
-		for _, p := range patterns {
-			if p.re.Match(line) {
-				t.Fatalf("gate suppressed a match: pattern %q matched %q", p.kind, line)
+		if got := patternMasks[indexOfKind(t, p.kind)]; got != want {
+			t.Fatalf("mask for %q = %b, want %b", p.kind, got, want)
+		}
+	}
+	// Every pattern must have a mask, and a restricted mask may only name
+	// needles the gate actually has.
+	for i, p := range patterns {
+		if patternMasks[i] == 0 {
+			t.Fatalf("pattern %q has an empty mask, which would suppress every line", p.kind)
+		}
+		if patternMasks[i] == allNeedles {
+			continue
+		}
+		if patternMasks[i]&^(1<<uint(len(gateNeedles))-1) != 0 {
+			t.Fatalf("pattern %q mask names a needle outside gateNeedles", p.kind)
+		}
+	}
+}
+
+func indexOfKind(t *testing.T, kind string) int {
+	t.Helper()
+	for i, p := range patterns {
+		if p.kind == kind {
+			return i
+		}
+	}
+	t.Fatalf("no pattern %q", kind)
+	return -1
+}
+
+// The derivation itself: a folded literal never gets credit for a needle
+// containing s or k (Go's (?i) folds ſ and the Kelvin sign, which the gate
+// cannot see), and an alternation with a branch that pins nothing is
+// unrestricted.
+func TestRequiredNeedleMaskDerivation(t *testing.T) {
+	needles := [][]byte{[]byte("err"), []byte("time"), []byte("status"), []byte("fail")}
+	mask := func(src string) uint32 {
+		t.Helper()
+		tree, err := syntax.Parse(src, syntax.Perl)
+		if err != nil {
+			t.Fatalf("parse %q: %v", src, err)
+		}
+		return requiredNeedleMask(tree, needles)
+	}
+	const errBit, timeBit, statusBit, failBit = 1, 2, 4, 8
+	for src, want := range map[string]uint32{
+		`error: `:           errBit,
+		`ERROR: `:           errBit, // case-insensitive by the gate's folding
+		`(?i)error: `:       errBit, // s/k-free needle, credited
+		`(?i)status `:       0,      // s in the needle: never credited to a folded literal
+		`status `:           statusBit,
+		`^timeout`:          timeBit,
+		`fail|timeout`:      failBit | timeBit,
+		`fail|.*`:           0, // an unrestricted branch makes the pattern unrestricted
+		`(fail|timeout)+`:   failBit | timeBit,
+		`(fail|timeout)*`:   0,
+		`x{2,5}timeout`:     timeBit,
+		`x{0,5}timeout`:     timeBit,
+		`\d+ errors`:        errBit,
+		`[ab]+timeout`:      timeBit,
+		`^$`:                0,
+		`(?i)timed out|err`: timeBit | errBit,
+	} {
+		if got := mask(src); got != want {
+			t.Fatalf("requiredNeedleMask(%q) = %b, want %b", src, got, want)
+		}
+	}
+}
+
+// MatchIDs must agree with Match and with a plain substring search for every
+// needle, over content that includes NUL and high bytes.
+func TestAutomatonMatchIDsParity(t *testing.T) {
+	needles := [][]byte{[]byte("err"), []byte("fail"), []byte("timeout"), []byte("错误"), []byte("\x00\xff")}
+	a := buildAutomaton(needles, false)
+	corpus := []string{
+		"", "error: boom", "FAIL fast", "a timeout occurred", "an 错误 happened",
+		"nothing here", "err", "fail", "timeout", "错误", "\x00", "\xff", "a\x00b",
+		"err\x00fail", "time\xffout", "错误err", "x错误y", "errfailtimeout",
+	}
+	for _, line := range corpus {
+		ids := a.MatchIDs([]byte(line))
+		if (ids != 0) != a.Match([]byte(line)) {
+			t.Fatalf("%q: MatchIDs = %b but Match = %v", line, ids, a.Match([]byte(line)))
+		}
+		for i, n := range needles {
+			want := bytes.Contains([]byte(line), n)
+			if got := ids&(1<<uint(i)) != 0; got != want {
+				t.Fatalf("%q: needle %q reported %v, want %v", line, n, got, want)
 			}
 		}
 	}

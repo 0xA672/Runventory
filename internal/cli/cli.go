@@ -293,7 +293,7 @@ func (a *App) retrieve(ctx context.Context, opt Options, c *github.Client, store
 // it is committed, so the scan overlaps the remaining downloads instead of
 // costing a second full pass over the logs afterwards.
 func (a *App) retrieveWithFindings(ctx context.Context, opt Options, c *github.Client, store *cache.Store, resolved discovery.Resolved, jobs []github.Job) (*retrieval.Result, map[int64][]inspection.Finding, error) {
-	scan := newFindingsScan(opt)
+	scan := newFindingsScan(ctx, opt)
 	res, err := retrieval.Fetch(ctx, c, store, resolved.Repo, resolved.Selection.Run, jobs, retrieval.Options{
 		Concurrency: opt.Concurrency,
 		Refresh:     opt.Refresh,

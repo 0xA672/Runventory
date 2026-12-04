@@ -2,6 +2,7 @@ package inspection
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"regexp"
@@ -72,7 +73,7 @@ func benchStreamErrors(b *testing.B, size int) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		out, err := StreamErrors(bytes.NewReader(data), 0, DefaultMaxLineBytes)
+		out, err := StreamErrors(context.Background(), bytes.NewReader(data), 0, DefaultMaxLineBytes)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -91,7 +92,7 @@ func BenchmarkStreamFilterGrep16MiB(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		res, err := StreamFilter(bytes.NewReader(data), opt, DefaultMaxLineBytes)
+		res, err := StreamFilter(context.Background(), bytes.NewReader(data), opt, DefaultMaxLineBytes)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -107,7 +108,7 @@ func BenchmarkStreamFilterNoPattern16MiB(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		res, err := StreamFilter(bytes.NewReader(data), FilterOptions{}, DefaultMaxLineBytes)
+		res, err := StreamFilter(context.Background(), bytes.NewReader(data), FilterOptions{}, DefaultMaxLineBytes)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -126,7 +127,7 @@ func BenchmarkStreamFilterRareLiteral16MiB(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		res, err := StreamFilter(bytes.NewReader(data), opt, DefaultMaxLineBytes)
+		res, err := StreamFilter(context.Background(), bytes.NewReader(data), opt, DefaultMaxLineBytes)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -143,7 +144,7 @@ func BenchmarkStreamFilterRareRegex16MiB(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		res, err := StreamFilter(bytes.NewReader(data), opt, DefaultMaxLineBytes)
+		res, err := StreamFilter(context.Background(), bytes.NewReader(data), opt, DefaultMaxLineBytes)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -215,6 +216,50 @@ func BenchmarkNeedsPatterns16MiB(b *testing.B) {
 		}
 		if hits == 0 {
 			b.Fatal("no gate hits")
+		}
+	}
+}
+
+// synthNeedleHeavyLog builds a log where most lines contain a gate needle but
+// almost none matches a pattern. That is the workload per-pattern gating exists
+// for: the gate lets the lines through, and without the masks every one of them
+// would run all twenty regexps.
+func synthNeedleHeavyLog(size int) []byte {
+	var b bytes.Buffer
+	b.Grow(size + 256)
+	i := 0
+	for b.Len() < size {
+		switch i % 4 {
+		case 0:
+			fmt.Fprintf(&b, "warning: %d errors and 0 failures in module build-%d\n", i%7, i)
+		case 1:
+			fmt.Fprintf(&b, "elapsed time: %d.2s for step %d\n", i%59, i)
+		case 2:
+			fmt.Fprintf(&b, "processed %d items without any exception being raised\n", i)
+		default:
+			if i%4000 == 3 {
+				b.WriteString("##[error]something actually broke\n")
+			} else {
+				fmt.Fprintf(&b, "  %.60d ordinary output line with a reasonable width\n", i)
+			}
+		}
+		i++
+	}
+	return b.Bytes()
+}
+
+func BenchmarkStreamErrorsNeedleHeavy16MiB(b *testing.B) {
+	data := synthNeedleHeavyLog(16 << 20)
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, err := StreamErrors(context.Background(), bytes.NewReader(data), 0, DefaultMaxLineBytes)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(out) == 0 {
+			b.Fatal("no findings")
 		}
 	}
 }

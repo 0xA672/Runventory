@@ -2,14 +2,37 @@ package inspection
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io"
+	"math/rand"
 	"reflect"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 )
+
+// filter and extractErrors wrap the ctx-taking entry points for the tests that
+// only care about the result; cancellation has its own tests below.
+func filter(t testing.TB, lines []Line, opt FilterOptions) FilterResult {
+	t.Helper()
+	res, err := Filter(context.Background(), lines, opt)
+	if err != nil {
+		t.Fatalf("Filter: %v", err)
+	}
+	return res
+}
+
+func extractErrors(t testing.TB, content []byte, max int) []Finding {
+	t.Helper()
+	out, err := ExtractErrors(context.Background(), content, max)
+	if err != nil {
+		t.Fatalf("ExtractErrors: %v", err)
+	}
+	return out
+}
 
 func TestSplitLines(t *testing.T) {
 	if got := SplitLines(nil); got != nil {
@@ -31,7 +54,7 @@ func TestSplitLines(t *testing.T) {
 
 func TestFilterWithoutPatternReturnsAll(t *testing.T) {
 	lines := SplitLines([]byte("one\ntwo\nthree\n"))
-	fr := Filter(lines, FilterOptions{})
+	fr := filter(t, lines, FilterOptions{})
 	if fr.MatchCount != 3 || len(fr.Matches) != 3 {
 		t.Fatalf("got %d matches", fr.MatchCount)
 	}
@@ -43,7 +66,7 @@ func TestFilterWithoutPatternReturnsAll(t *testing.T) {
 func TestFilterWithContext(t *testing.T) {
 	content := []byte("l1\nl2\nboom error\nl4\nl5\nl6\n")
 	lines := SplitLines(content)
-	fr := Filter(lines, FilterOptions{Pattern: regexp.MustCompile("error"), Context: 1})
+	fr := filter(t, lines, FilterOptions{Pattern: regexp.MustCompile("error"), Context: 1})
 	if fr.MatchCount != 1 {
 		t.Fatalf("matches = %d", fr.MatchCount)
 	}
@@ -62,7 +85,7 @@ func TestFilterWithContext(t *testing.T) {
 func TestFilterCap(t *testing.T) {
 	content := []byte("error 1\nerror 2\nerror 3\n")
 	lines := SplitLines(content)
-	fr := Filter(lines, FilterOptions{Pattern: regexp.MustCompile("error"), MaxMatches: 2})
+	fr := filter(t, lines, FilterOptions{Pattern: regexp.MustCompile("error"), MaxMatches: 2})
 	if !fr.CapApplied || len(fr.Matches) != 2 || fr.MatchCount != 3 {
 		t.Fatalf("cap: %#v", fr)
 	}
@@ -117,10 +140,10 @@ func TestPrefilterIsSound(t *testing.T) {
 				want++
 			}
 		}
-		if got := Filter(lines, FilterOptions{Pattern: re}); got.MatchCount != want {
+		if got := filter(t, lines, FilterOptions{Pattern: re}); got.MatchCount != want {
 			t.Fatalf("pattern %q: in-memory count = %d, plain = %d", src, got.MatchCount, want)
 		}
-		fr, err := StreamFilter(strings.NewReader(stream.String()), FilterOptions{Pattern: re}, DefaultMaxLineBytes)
+		fr, err := StreamFilter(context.Background(), strings.NewReader(stream.String()), FilterOptions{Pattern: re}, DefaultMaxLineBytes)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -209,10 +232,10 @@ func TestAlternationLiteralsMatchEngine(t *testing.T) {
 				want++
 			}
 		}
-		if got := Filter(lines, FilterOptions{Pattern: re}); got.MatchCount != want {
+		if got := filter(t, lines, FilterOptions{Pattern: re}); got.MatchCount != want {
 			t.Fatalf("pattern %q: in-memory count = %d, engine = %d", src, got.MatchCount, want)
 		}
-		fr, err := StreamFilter(strings.NewReader(stream.String()), FilterOptions{Pattern: re}, DefaultMaxLineBytes)
+		fr, err := StreamFilter(context.Background(), strings.NewReader(stream.String()), FilterOptions{Pattern: re}, DefaultMaxLineBytes)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -232,7 +255,7 @@ PASS
 make: *** [Makefile:3: test] Error 2
 all good
 `)
-	got := ExtractErrors(content, 10)
+	got := extractErrors(t, content, 10)
 	if len(got) < 4 {
 		t.Fatalf("expected several findings, got %#v", got)
 	}
@@ -261,18 +284,18 @@ all good
 
 func TestExtractErrorsIgnoresNoise(t *testing.T) {
 	content := []byte("Building...\nAll tests passed\ncoverage: 91%\nerror-free build complete\n")
-	if got := ExtractErrors(content, 10); len(got) != 0 {
+	if got := extractErrors(t, content, 10); len(got) != 0 {
 		t.Fatalf("unexpected findings: %#v", got)
 	}
 }
 
 func TestExtractErrorsDedupeAndCap(t *testing.T) {
 	content := []byte("error: same\nerror: same\nerror: same\nerror: other\n")
-	got := ExtractErrors(content, 2)
+	got := extractErrors(t, content, 2)
 	if len(got) != 2 {
 		t.Fatalf("cap not applied: %#v", got)
 	}
-	got = ExtractErrors(content, 10)
+	got = extractErrors(t, content, 10)
 	if len(got) != 2 {
 		t.Fatalf("dedupe not applied: %#v", got)
 	}
@@ -299,8 +322,8 @@ func TestStreamFilterMatchesFilter(t *testing.T) {
 					if pat != "" {
 						opt.Pattern = regexp.MustCompile(pat)
 					}
-					want := Filter(SplitLines([]byte(content)), opt)
-					got, err := StreamFilter(strings.NewReader(content), opt, DefaultMaxLineBytes)
+					want := filter(t, SplitLines([]byte(content)), opt)
+					got, err := StreamFilter(context.Background(), strings.NewReader(content), opt, DefaultMaxLineBytes)
 					if err != nil {
 						t.Fatalf("pattern %q ctx %d max %d: %v", pat, ctx, max, err)
 					}
@@ -324,7 +347,7 @@ func TestSplitChunksAlignsToLineStarts(t *testing.T) {
 	}
 	data := []byte(b.String())
 	for _, parts := range []int{1, 2, 3, 7, 32, 500} {
-		chunks, err := SplitChunks(bytes.NewReader(data), int64(len(data)), parts)
+		chunks, err := SplitChunks(context.Background(), bytes.NewReader(data), int64(len(data)), parts)
 		if err != nil {
 			t.Fatalf("%d parts: %v", parts, err)
 		}
@@ -358,7 +381,7 @@ func TestSplitChunksAlignsToLineStarts(t *testing.T) {
 func TestStreamFilterTruncatesLongLines(t *testing.T) {
 	long := strings.Repeat("x", 4096)
 	content := "short\nerror " + long + "\ntail\n"
-	got, err := StreamFilter(strings.NewReader(content),
+	got, err := StreamFilter(context.Background(), strings.NewReader(content),
 		FilterOptions{Pattern: regexp.MustCompile("^error")}, 256)
 	if err != nil {
 		t.Fatal(err)
@@ -379,7 +402,7 @@ func TestStreamFilterTruncatesLongLines(t *testing.T) {
 
 // Output is reported per line, so matching is per line too.
 func TestStreamFilterMatchesPerLine(t *testing.T) {
-	got, err := StreamFilter(strings.NewReader("a\nb\n"),
+	got, err := StreamFilter(context.Background(), strings.NewReader("a\nb\n"),
 		FilterOptions{Pattern: regexp.MustCompile("a\nb")}, DefaultMaxLineBytes)
 	if err != nil {
 		t.Fatal(err)
@@ -394,8 +417,8 @@ func TestStreamErrorsMatchesExtractErrors(t *testing.T) {
 		"--- FAIL: TestThing\nerror: cannot find value\nPASS\n" +
 		"make: *** [Makefile:3: test] Error 2\nerror: cannot find value\n")
 	for _, max := range []int{0, 1, 2, 50} {
-		want := ExtractErrors(content, max)
-		got, err := StreamErrors(bytes.NewReader(content), max, DefaultMaxLineBytes)
+		want := extractErrors(t, content, max)
+		got, err := StreamErrors(context.Background(), bytes.NewReader(content), max, DefaultMaxLineBytes)
 		if err != nil {
 			t.Fatalf("max %d: %v", max, err)
 		}
@@ -411,7 +434,7 @@ func TestStreamErrorsMatchesExtractErrors(t *testing.T) {
 func TestStreamErrorsCollapsesDuplicatesAcrossUnicodeWhitespace(t *testing.T) {
 	for _, space := range []string{"\u00a0", "\u2028", "\u3000"} {
 		content := []byte("error: boom" + space + "\nerror: boom" + space + "\n")
-		got, err := StreamErrors(bytes.NewReader(content), 0, DefaultMaxLineBytes)
+		got, err := StreamErrors(context.Background(), bytes.NewReader(content), 0, DefaultMaxLineBytes)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -557,7 +580,7 @@ func TestStreamFilterManyMatchesStaysLinear(t *testing.T) {
 		b.WriteString("error: line\n")
 	}
 	start := time.Now()
-	res, err := StreamFilter(strings.NewReader(b.String()), FilterOptions{
+	res, err := StreamFilter(context.Background(), strings.NewReader(b.String()), FilterOptions{
 		Pattern: regexp.MustCompile(`error: `),
 		Context: 1,
 	}, DefaultMaxLineBytes)
@@ -588,8 +611,8 @@ func TestStreamFilterExtremeContext(t *testing.T) {
 			for _, ctx := range []int{0, 1, 2, 100, 1000} {
 				for _, max := range []int{0, 1, 3} {
 					opt := FilterOptions{Pattern: pat, Context: ctx, MaxMatches: max}
-					want := Filter(SplitLines([]byte(content)), opt)
-					got, err := StreamFilter(strings.NewReader(content), opt, DefaultMaxLineBytes)
+					want := filter(t, SplitLines([]byte(content)), opt)
+					got, err := StreamFilter(context.Background(), strings.NewReader(content), opt, DefaultMaxLineBytes)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -637,8 +660,8 @@ func TestLiteralMatchesLikePattern(t *testing.T) {
 	lines := SplitLines(content)
 	const pat = "error"
 
-	withRe := Filter(lines, FilterOptions{Pattern: regexp.MustCompile(pat)})
-	withLit := Filter(lines, FilterOptions{Pattern: regexp.MustCompile(pat), Literal: []byte(pat)})
+	withRe := filter(t, lines, FilterOptions{Pattern: regexp.MustCompile(pat)})
+	withLit := filter(t, lines, FilterOptions{Pattern: regexp.MustCompile(pat), Literal: []byte(pat)})
 	if withLit.MatchCount != withRe.MatchCount {
 		t.Fatalf("literal matches = %d, regexp = %d", withLit.MatchCount, withRe.MatchCount)
 	}
@@ -648,11 +671,11 @@ func TestLiteralMatchesLikePattern(t *testing.T) {
 		}
 	}
 
-	reRes, err := StreamFilter(bytes.NewReader(content), FilterOptions{Pattern: regexp.MustCompile(pat)}, DefaultMaxLineBytes)
+	reRes, err := StreamFilter(context.Background(), bytes.NewReader(content), FilterOptions{Pattern: regexp.MustCompile(pat)}, DefaultMaxLineBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	litRes, err := StreamFilter(bytes.NewReader(content), FilterOptions{
+	litRes, err := StreamFilter(context.Background(), bytes.NewReader(content), FilterOptions{
 		Pattern: regexp.MustCompile(pat), Literal: []byte(pat),
 	}, DefaultMaxLineBytes)
 	if err != nil {
@@ -662,7 +685,7 @@ func TestLiteralMatchesLikePattern(t *testing.T) {
 		t.Fatalf("stream literal = %d, regexp = %d", litRes.MatchCount, reRes.MatchCount)
 	}
 	// A literal with no occurrence must match nothing.
-	if got := Filter(lines, FilterOptions{Literal: []byte("absent")}); got.MatchCount != 0 {
+	if got := filter(t, lines, FilterOptions{Literal: []byte("absent")}); got.MatchCount != 0 {
 		t.Fatalf("matchCount = %d, want 0", got.MatchCount)
 	}
 }
@@ -670,7 +693,7 @@ func TestLiteralMatchesLikePattern(t *testing.T) {
 // A literal search must not be confused by regex metacharacters in the log.
 func TestLiteralTreatsMetacharactersAsText(t *testing.T) {
 	lines := SplitLines([]byte("a.b\naXb\n"))
-	got := Filter(lines, FilterOptions{Pattern: regexp.MustCompile(`a\.b`), Literal: []byte("a.b")})
+	got := filter(t, lines, FilterOptions{Pattern: regexp.MustCompile(`a\.b`), Literal: []byte("a.b")})
 	if got.MatchCount != 1 || got.Matches[0].Text != "a.b" {
 		t.Fatalf("matches = %#v", got.Matches)
 	}
@@ -679,7 +702,7 @@ func TestLiteralTreatsMetacharactersAsText(t *testing.T) {
 func TestLineScannerMultiChunkLongLine(t *testing.T) {
 	long := strings.Repeat("y", 500*1024)
 	content := "first\n" + long + "\nthird\n"
-	got, err := StreamFilter(strings.NewReader(content), FilterOptions{}, 1024)
+	got, err := StreamFilter(context.Background(), strings.NewReader(content), FilterOptions{}, 1024)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -709,12 +732,12 @@ func TestStreamFilterFnMatchesStreamFilter(t *testing.T) {
 		{Literal: []byte("err"), Context: 1},
 	}
 	for i, opt := range cases {
-		want, err := StreamFilter(strings.NewReader(content), opt, DefaultMaxLineBytes)
+		want, err := StreamFilter(context.Background(), strings.NewReader(content), opt, DefaultMaxLineBytes)
 		if err != nil {
 			t.Fatalf("case %d: StreamFilter: %v", i, err)
 		}
 		var got []Match
-		stats, err := StreamFilterFn(strings.NewReader(content), opt, DefaultMaxLineBytes, func(m Match) error {
+		stats, err := StreamFilterFn(context.Background(), strings.NewReader(content), opt, DefaultMaxLineBytes, func(m Match) error {
 			got = append(got, m)
 			return nil
 		})
@@ -736,7 +759,7 @@ func TestStreamFilterFnMatchesStreamFilter(t *testing.T) {
 func TestStreamFilterFnStopsOnEmitError(t *testing.T) {
 	stop := errors.New("stop")
 	emitted := 0
-	_, err := StreamFilterFn(strings.NewReader("err\nok\nerr\n"),
+	_, err := StreamFilterFn(context.Background(), strings.NewReader("err\nok\nerr\n"),
 		FilterOptions{Pattern: regexp.MustCompile("err")}, DefaultMaxLineBytes,
 		func(Match) error {
 			emitted++
@@ -794,6 +817,24 @@ func TestAutomatonHandlesSuffixNeedles(t *testing.T) {
 	}
 }
 
+// MatchString must agree with Match on every input, including NUL and
+// high-byte content, since the decoded path relies on it.
+func TestAutomatonMatchStringParity(t *testing.T) {
+	needles := [][]byte{[]byte("err"), []byte("fail"), []byte("timeout"), []byte("错误"), []byte("\x00\xff")}
+	a := buildAutomaton(needles, false)
+	corpus := []string{
+		"", "error: boom", "FAIL fast", "a timeout occurred", "an 错误 happened",
+		"nothing here", "err", "fail", "timeout", "错误", "\x00", "\xff", "a\x00b",
+		"err\x00fail", "time\xffout", "错误err", "x错误y",
+	}
+	for _, line := range corpus {
+		want := a.Match([]byte(line))
+		if got := a.MatchString(line); got != want {
+			t.Fatalf("%q: MatchString = %v, Match = %v", line, got, want)
+		}
+	}
+}
+
 // Past the table-size cap the automaton is not built and the per-literal loop
 // must still produce the right answer.
 func TestAlternationFallsBackWhenTooLarge(t *testing.T) {
@@ -808,4 +849,209 @@ func TestAlternationFallsBackWhenTooLarge(t *testing.T) {
 			t.Fatalf("%q: got %v, want %v", line, got, want)
 		}
 	}
+}
+
+// literalPrefix may only return a literal that every match of the pattern
+// contains: the prefilter rejects a line on that basis, so an unsound literal
+// would silently drop matches. Anchored and grouped patterns must still get
+// one, since the anchor contributes no text.
+func TestLiteralPrefixIsSound(t *testing.T) {
+	patterns := []string{
+		`^step`, `^.*error`, `^\d+ errors`, `(error): \d+`, `\berror\b`,
+		`error|timeout`, `(?i)error`, `err(or)?`, `x{2,5}y`, `x{0,5}y`,
+		`a+b`, `a*b`, `^$`, `.*`, `[ab]+c`, `^panic:`, `(?m)^foo`,
+		`^--- FAIL: \S`, `^FAIL\s+\S+`, `^\S+\.go:\d+(:\d+)?: `,
+		`::error( file=[^:]*)?(line=\d+)?::`, `(?i)^\s*(fatal )?error: `,
+		`(?i)(exited|terminated) with (code|status) [1-9]\d*`, `^\s*E\s{2,}\S`,
+		`^make(\[\d+\])?: \*\*\*`, `foo|^bar`, `^a|^b`, `^a$`, `\Aab\z`,
+	}
+	corpus := []string{
+		"", " ", "step", "step 1", "  step", "astep", "error: 5", "error:",
+		"5 errors", "an error occurred", "timeout", "panic: boom", "foo bar",
+		"xxxy", "y", "xy", "ab", "aaab", "b", "ERROR", "err", "or", "errr",
+		"a", "c", "abc", "ac", "xxy", "\tstep", "--- FAIL: TestX", "FAIL\tpkg\t0.2s",
+		"main.go:12:3: undefined: x", "::error file=a.go,line=3::broken",
+		"  fatal error: stdlib.h: no such file", "exited with code 127",
+		"terminated with status 137", "E   AssertionError", "make: *** [t] Error 1",
+		"make[2]: *** [x] Error 2", "bar", "foo",
+	}
+	for _, src := range patterns {
+		re := regexp.MustCompile(src)
+		lit := literalPrefix(re)
+		for _, line := range corpus {
+			if re.MatchString(line) && lit != nil && !strings.Contains(line, string(lit)) {
+				t.Fatalf("literalPrefix(%q) = %q, but it does not occur in match %q", src, lit, line)
+			}
+		}
+	}
+	// Anchored literals must still engage: the fast path is otherwise dead for
+	// every `^`-anchored pattern, which is most of the error patterns.
+	for src, want := range map[string]string{
+		`^step`:    "step",
+		`^panic:`:  "panic:",
+		`(?m)^foo`: "foo",
+		`\bfoo\b`:  "foo",
+	} {
+		if got := string(literalPrefix(regexp.MustCompile(src))); got != want {
+			t.Fatalf("literalPrefix(%q) = %q, want %q", src, got, want)
+		}
+	}
+	// Exhaustive over a small alphabet: every string up to length 6.
+	small := []string{
+		`^ab`, `ab`, `a+b`, `a*b`, `(a|b)c`, `a{2,3}b`, `^a|b`, `\bab\b`, `a$`,
+		`^$`, `ab|ba`, `(?i)ab`, `[^a]b`, `^a(b|c)*$`, `(ab)+`, `(ab)*`, `^a|b$`,
+	}
+	for _, src := range small {
+		re := regexp.MustCompile(src)
+		lit := literalPrefix(re)
+		var rec func(prefix string, depth int)
+		rec = func(prefix string, depth int) {
+			if re.MatchString(prefix) && lit != nil && !strings.Contains(prefix, string(lit)) {
+				t.Fatalf("literalPrefix(%q) = %q, but it does not occur in match %q", src, lit, prefix)
+			}
+			if depth == 0 {
+				return
+			}
+			for _, c := range "ab" {
+				rec(prefix+string(c), depth-1)
+			}
+		}
+		rec("", 6)
+	}
+}
+
+// An alternation-heavy grep, to keep the automaton/loop trade-off behind
+// maxAutomatonNeedleBytes measurable rather than assumed.
+func BenchmarkAlternationMatch(b *testing.B) {
+	rng := rand.New(rand.NewSource(3))
+	lines := make([][]byte, 4096)
+	for i := range lines {
+		ln := make([]byte, 100)
+		for j := range ln {
+			ln[j] = byte('a' + rng.Intn(26))
+		}
+		lines[i] = ln
+	}
+	lits := make([][]byte, 16)
+	for i := range lits {
+		lit := make([]byte, 8)
+		for j := range lit {
+			lit[j] = byte('a' + rng.Intn(26))
+		}
+		lits[i] = lit
+	}
+	loop := FilterOptions{literals: lits}
+	auto := FilterOptions{literalSet: buildAutomaton(lits, false)}
+	for _, tc := range []struct {
+		name string
+		opt  FilterOptions
+	}{{"loop", loop}, {"automaton", auto}} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				tc.opt.matchBytes(lines[i&4095])
+			}
+		})
+	}
+}
+
+// cancelAfter cancels ctx once the reader has produced n bytes, which makes a
+// mid-scan cancellation deterministic without racing a goroutine.
+type cancelAfter struct {
+	r      io.Reader
+	cancel context.CancelFunc
+	after  int
+	read   int
+}
+
+func (c *cancelAfter) Read(p []byte) (int, error) {
+	if c.read >= c.after {
+		c.cancel()
+	}
+	n, err := c.r.Read(p)
+	c.read += n
+	return n, err
+}
+
+// errReader fails any read, so a test can prove nothing was read.
+type errReader struct{ err error }
+
+func (e *errReader) Read([]byte) (int, error) { return 0, e.err }
+
+// A cancelled context must stop every scan entry point promptly, and the caller
+// must be able to tell a partial result from a complete one: each returns
+// ctx.Err() alongside whatever it had accumulated.
+func TestScansStopOnCancellation(t *testing.T) {
+	const lines = 20000
+	var b strings.Builder
+	for i := 0; i < lines; i++ {
+		fmt.Fprintf(&b, "line %d\n", i)
+	}
+	content := b.String()
+
+	t.Run("already cancelled does no work", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		boom := &errReader{err: errors.New("must not be read")}
+		if _, err := StreamFilterFn(ctx, boom, FilterOptions{}, DefaultMaxLineBytes, func(Match) error { return nil }); !errors.Is(err, context.Canceled) {
+			t.Fatalf("StreamFilterFn err = %v, want context.Canceled", err)
+		}
+		if err := EachLine(ctx, boom, DefaultMaxLineBytes, func([]byte, bool) bool { return true }); !errors.Is(err, context.Canceled) {
+			t.Fatalf("EachLine err = %v, want context.Canceled", err)
+		}
+		if _, err := StreamErrors(ctx, boom, 0, DefaultMaxLineBytes); !errors.Is(err, context.Canceled) {
+			t.Fatalf("StreamErrors err = %v, want context.Canceled", err)
+		}
+		if _, err := Filter(ctx, SplitLines([]byte("a\nb\n")), FilterOptions{}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Filter err = %v, want context.Canceled", err)
+		}
+		if _, err := SplitChunks(ctx, bytes.NewReader([]byte("a\nb\n")), 4, 2); !errors.Is(err, context.Canceled) {
+			t.Fatalf("SplitChunks err = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("mid-scan", func(t *testing.T) {
+		// Cancel after ~1000 lines; the next 256-line check must notice.
+		after := len("line 0\n") * 1000
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		r := &cancelAfter{r: strings.NewReader(content), cancel: cancel, after: after}
+
+		stats, err := StreamFilterFn(ctx, r, FilterOptions{Pattern: regexp.MustCompile("line")}, DefaultMaxLineBytes, func(Match) error { return nil })
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("StreamFilterFn err = %v, want context.Canceled", err)
+		}
+		if stats.TotalLines == 0 || stats.TotalLines >= lines {
+			t.Fatalf("scan read %d of %d lines; want a partial scan", stats.TotalLines, lines)
+		}
+
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		seen := 0
+		err = EachLine(ctx2, &cancelAfter{r: strings.NewReader(content), cancel: cancel2, after: after}, DefaultMaxLineBytes, func([]byte, bool) bool {
+			seen++
+			return true
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("EachLine err = %v, want context.Canceled", err)
+		}
+		if seen == 0 || seen >= lines {
+			t.Fatalf("EachLine delivered %d of %d lines; want a partial scan", seen, lines)
+		}
+
+		ctx3, cancel3 := context.WithCancel(context.Background())
+		defer cancel3()
+		out, err := StreamErrors(ctx3, &cancelAfter{r: strings.NewReader(content), cancel: cancel3, after: after}, 0, DefaultMaxLineBytes)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("StreamErrors err = %v, want context.Canceled", err)
+		}
+		_ = out
+	})
+
+	t.Run("uncancelled scan is unaffected", func(t *testing.T) {
+		stats, err := StreamFilterFn(context.Background(), strings.NewReader(content), FilterOptions{}, DefaultMaxLineBytes, func(Match) error { return nil })
+		if err != nil || stats.TotalLines != lines {
+			t.Fatalf("stats = %+v err = %v, want %d lines", stats, err, lines)
+		}
+	})
 }

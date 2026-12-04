@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,10 +21,15 @@ import (
 
 	"github.com/0xA672/rnv/internal/discovery"
 	"github.com/0xA672/rnv/internal/github"
+	"github.com/0xA672/rnv/internal/inspection"
 	"github.com/0xA672/rnv/internal/retrieval"
 )
 
-// ghServer is a fake GitHub Actions API.
+// ghServer is a fake GitHub Actions API. It paginates the way GitHub does:
+// page and per_page are honoured (per_page defaults to 30 and is capped at
+// 100), total_count is the unpaginated total, and a Link header with
+// rel="next" is sent while pages remain. A fake that ignored those parameters
+// would let a pagination bug pass every test that goes through the CLI.
 type ghServer struct {
 	mu           sync.Mutex
 	runs         []github.Run
@@ -31,6 +37,53 @@ type ghServer struct {
 	logs         map[int64]string
 	missingLogs  map[int64]bool
 	unauthorized bool
+	// seen records the request URI of every call, in order.
+	seen []string
+}
+
+// pageWindow returns the slice bounds GitHub would return for the request's
+// page and per_page, along with the page size and page number it used. A page
+// past the end is empty rather than an error.
+func pageWindow(r *http.Request, n int) (start, end, per, page int) {
+	per = 30
+	if v, err := strconv.Atoi(r.URL.Query().Get("per_page")); err == nil && v > 0 {
+		per = v
+	}
+	if per > 100 {
+		per = 100
+	}
+	page = 1
+	if v, err := strconv.Atoi(r.URL.Query().Get("page")); err == nil && v > 0 {
+		page = v
+	}
+	if page-1 > n/per {
+		// Past the last page; keep the arithmetic away from overflow.
+		return n, n, per, page
+	}
+	start = (page - 1) * per
+	if end = start + per; end > n {
+		end = n
+	}
+	return start, end, per, page
+}
+
+// linkHeader builds the Link header GitHub sends while more pages remain.
+func linkHeader(r *http.Request, page, per, total int) string {
+	if per <= 0 || page > total/per {
+		return ""
+	}
+	pageURL := func(p int) string {
+		u := *r.URL
+		q := u.Query()
+		q.Set("page", strconv.Itoa(p))
+		q.Set("per_page", strconv.Itoa(per))
+		u.RawQuery = q.Encode()
+		u.Scheme = "https"
+		u.Host = r.Host
+		return u.String()
+	}
+	last := (total + per - 1) / per
+	return fmt.Sprintf(`<%s>; rel="next", <%s>; rel="last"`, pageURL(page+1), pageURL(last))
 }
 
 func (g *ghServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -42,15 +95,24 @@ func (g *ghServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := r.URL.Path
+	g.seen = append(g.seen, r.URL.RequestURI())
 	writeJSON := func(v any) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(v)
 	}
 	switch {
 	case strings.HasSuffix(path, "/actions/runs"):
-		writeJSON(map[string]any{"total_count": len(g.runs), "workflow_runs": g.runs})
+		start, end, per, page := pageWindow(r, len(g.runs))
+		if link := linkHeader(r, page, per, len(g.runs)); link != "" {
+			w.Header().Set("Link", link)
+		}
+		writeJSON(map[string]any{"total_count": len(g.runs), "workflow_runs": g.runs[start:end]})
 	case strings.HasSuffix(path, "/jobs"):
-		writeJSON(map[string]any{"total_count": len(g.jobs), "jobs": g.jobs})
+		start, end, per, page := pageWindow(r, len(g.jobs))
+		if link := linkHeader(r, page, per, len(g.jobs)); link != "" {
+			w.Header().Set("Link", link)
+		}
+		writeJSON(map[string]any{"total_count": len(g.jobs), "jobs": g.jobs[start:end]})
 	case strings.Contains(path, "/actions/jobs/") && strings.HasSuffix(path, "/logs"):
 		id := idBeforeLogs(path)
 		if g.missingLogs[id] {
@@ -606,6 +668,69 @@ func TestUnknownJobExitCode(t *testing.T) {
 	}
 }
 
+// The default view picks the most recent run. With more runs than fit on one
+// page, that run is on the last page, so this fails if the client loses or
+// duplicates any page on the way there — the end-to-end guard for pagination.
+func TestRunListPaginates(t *testing.T) {
+	e := newTestEnv(t)
+	created := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	const total = 230
+	runs := make([]github.Run, 0, total)
+	for i := 1; i <= total; i++ {
+		runs = append(runs, github.Run{
+			ID: int64(1000 + i), RunNumber: int64(i), Attempt: 1, WorkflowID: 9, Name: "CI",
+			Path: ".github/workflows/ci.yml", HeadSHA: "abcdef1234567890",
+			HeadBranch: "main", Event: "push", Status: "completed",
+			Conclusion: "failure", CreatedAt: created.Add(time.Duration(i) * time.Hour),
+		})
+	}
+	// One run in the middle of the listing belongs to another workflow, so the
+	// CLI can be asked for it by name: it is the 57th run, which is past the
+	// small first page but still on the first full-size page. A client that
+	// kept the warm-up page and then jumped to page 2 would never see it.
+	runs[56].Name = "Nightly"
+	runs[56].Path = ".github/workflows/nightly.yml"
+	e.gh.runs = runs
+
+	code, out, errOut := e.run("--format", "json")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	if !strings.Contains(out, `"run_id": 1230`) {
+		t.Fatalf("expected the newest run 1230 in:\n%s", out)
+	}
+	code, out, errOut = e.run("--workflow", "nightly", "--format", "json")
+	if code != ExitOK {
+		t.Fatalf("nightly: exit = %d, stderr = %s", code, errOut)
+	}
+	if !strings.Contains(out, `"run_id": 1057`) {
+		t.Fatalf("expected run 1057 from the middle of the listing in:\n%s", out)
+	}
+	// The fake honours per_page, so the client must have walked all three
+	// full-size pages: a warm-up page, then page 1 again at per_page=100, then
+	// pages 2 and 3.
+	e.gh.mu.Lock()
+	seen := append([]string(nil), e.gh.seen...)
+	e.gh.mu.Unlock()
+	var fullPages []string
+	for _, uri := range seen {
+		if strings.Contains(uri, "/actions/runs") && strings.Contains(uri, "per_page=100") {
+			fullPages = append(fullPages, uri)
+		}
+	}
+	for _, want := range []string{"page=1", "page=2", "page=3"} {
+		found := false
+		for _, uri := range fullPages {
+			if strings.Contains(uri, want) {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("no full-size request for %s; run requests were %v", want, seen)
+		}
+	}
+}
+
 func TestNoRunsExitCode(t *testing.T) {
 	e := newTestEnv(t)
 	e.gh.runs = nil
@@ -781,6 +906,103 @@ func TestChunkedGrepOutputMatchesSerial(t *testing.T) {
 	if got := strings.Count(serial, "error: boom"); got != 10 {
 		t.Fatalf("matched %d lines, want 10:\n%s", got, serial)
 	}
+
+}
+
+// A sparse line index replaces the chunked path's sequential pre-pass; the
+// rendered output must still be the serial output, byte for byte, including
+// for logs with empty lines, very long lines and no trailing newline.
+func TestChunkedGrepWithIndexMatchesSerial(t *testing.T) {
+	rng := rand.New(rand.NewSource(42))
+	var b strings.Builder
+	for b.Len() < 3<<20 {
+		switch rng.Intn(8) {
+		case 0:
+			b.WriteString("\n")
+		case 1:
+			b.WriteString(strings.Repeat("z", 1+rng.Intn(400000)) + "\n")
+		case 2:
+			fmt.Fprintf(&b, "line %d: error: boom\n", b.Len())
+		case 3:
+			fmt.Fprintf(&b, "error: nested error: error:\n")
+		default:
+			fmt.Fprintf(&b, "line %d: ordinary output\n", b.Len())
+		}
+	}
+	// No trailing newline on the last line.
+	data := []byte(strings.TrimSuffix(b.String(), "\n"))
+	path := filepath.Join(t.TempDir(), "log.txt")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	idx := inspection.NewLineIndexBuilder(inspection.LineIndexStep)
+	idx.Add(data)
+	index := idx.Entries()
+	if len(index) == 0 {
+		t.Fatal("test log produced no index entries")
+	}
+
+	var a App
+	opt := Options{Grep: "error", GrepRe: regexp.MustCompile("error")}
+	fopt := matchOptions(opt)
+	base := retrieval.JobResult{Job: github.Job{Name: "job"}, State: retrieval.Complete, Path: path}
+	var want bytes.Buffer
+	if _, err := a.writeMatchesTo(context.Background(), fopt, opt, base, &want); err != nil {
+		t.Fatal(err)
+	}
+	if want.Len() == 0 {
+		t.Fatal("serial scan found nothing")
+	}
+	for _, tc := range []struct {
+		name  string
+		index []inspection.LineIndexEntry
+	}{
+		{"with index", index},
+		{"without index", nil},
+	} {
+		res := base
+		res.LineIndex = tc.index
+		for _, workers := range []int{2, 3, 8} {
+			var got bytes.Buffer
+			if _, err := a.writeMatchesChunked(context.Background(), fopt, opt, res, &got, int64(len(data)), workers); err != nil {
+				t.Fatalf("%s workers %d: %v", tc.name, workers, err)
+			}
+			if got.String() != want.String() {
+				t.Fatalf("%s workers %d: chunked output differs from serial", tc.name, workers)
+			}
+		}
+	}
+}
+
+// A worker that cannot open its chunk has a read failure, not a write failure:
+// it must be reported as a "cannot read log" note with a nil error, matching
+// the serial path, rather than wrapped as errWriteFailed.
+func TestChunkedReadFailureIsNotAWriteFailure(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 5000; i++ {
+		fmt.Fprintf(&b, "line %d error: boom\n", i)
+	}
+	path := filepath.Join(t.TempDir(), "log.txt")
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Force every chunk open to fail. The initial open and split still succeed
+	// (they use os.Open directly), so the failure lands in the workers.
+	old := openChunkFile
+	defer func() { openChunkFile = old }()
+	openChunkFile = func(string) (*os.File, error) { return nil, errors.New("injected open failure") }
+
+	var a App
+	opt := Options{Grep: "error", GrepRe: regexp.MustCompile("error")}
+	fopt := matchOptions(opt)
+	res := retrieval.JobResult{Job: github.Job{Name: "job"}, State: retrieval.Complete, Path: path}
+	notes, err := a.writeMatchesChunked(context.Background(), fopt, opt, res, io.Discard, int64(len(b.String())), 4)
+	if err != nil {
+		t.Fatalf("read failure returned error %v, want a read note and nil error", err)
+	}
+	if len(notes) == 0 || !strings.Contains(notes[0], "cannot read log") {
+		t.Fatalf("notes = %v, want a cannot-read-log note", notes)
+	}
 }
 
 // The chunked path exists so one huge log can use more than one core. Both
@@ -809,7 +1031,7 @@ func BenchmarkGrepOneHugeLog(b *testing.B) {
 	b.Run("serial", func(b *testing.B) {
 		b.SetBytes(int64(len(data)))
 		for i := 0; i < b.N; i++ {
-			if _, err := a.writeMatchesTo(fopt, opt, res, io.Discard); err != nil {
+			if _, err := a.writeMatchesTo(context.Background(), fopt, opt, res, io.Discard); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -817,7 +1039,7 @@ func BenchmarkGrepOneHugeLog(b *testing.B) {
 	b.Run("chunked", func(b *testing.B) {
 		b.SetBytes(int64(len(data)))
 		for i := 0; i < b.N; i++ {
-			if _, err := a.writeMatchesChunked(fopt, opt, res, io.Discard, int64(len(data)), 8); err != nil {
+			if _, err := a.writeMatchesChunked(context.Background(), fopt, opt, res, io.Discard, int64(len(data)), 8); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -1064,5 +1286,61 @@ func TestNoLogsOnRunWithoutJobsIsNotAFailure(t *testing.T) {
 func TestNoLogsRejectedForJobs(t *testing.T) {
 	if _, err := ParseArgs([]string{"jobs", "--no-logs"}); err == nil {
 		t.Fatal("--no-logs was accepted for jobs, which never retrieves logs")
+	}
+}
+
+// A cancelled context must abort a scan on every path and be reported as a
+// cancellation, never as a read note or a write failure.
+func TestCancelledScanIsNotAFailureNote(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 5000; i++ {
+		fmt.Fprintf(&b, "line %d error: boom\n", i)
+	}
+	path := filepath.Join(t.TempDir(), "log.txt")
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	var a App
+	opt := Options{Grep: "error", GrepRe: regexp.MustCompile("error")}
+	fopt := matchOptions(opt)
+	res := retrieval.JobResult{Job: github.Job{Name: "job"}, State: retrieval.Complete, Path: path}
+	size := int64(len(b.String()))
+
+	for _, tc := range []struct {
+		name string
+		fn   func(io.Writer) ([]string, error)
+	}{
+		{"serial", func(w io.Writer) ([]string, error) { return a.writeMatchesTo(ctx, fopt, opt, res, w) }},
+		{"chunked", func(w io.Writer) ([]string, error) {
+			return a.writeMatchesChunked(ctx, fopt, opt, res, w, size, 4)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			notes, err := tc.fn(io.Discard)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("err = %v, want context.Canceled", err)
+			}
+			if len(notes) != 0 {
+				t.Fatalf("notes = %v, want none for a cancelled scan", notes)
+			}
+		})
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := a.printFirstLines(ctx, f, res, 10); !errors.Is(err, context.Canceled) {
+		t.Fatalf("printFirstLines err = %v, want context.Canceled", err)
+	}
+	if err := a.printRawLog(ctx, Options{}, res); !errors.Is(err, context.Canceled) {
+		t.Fatalf("printRawLog err = %v, want context.Canceled", err)
+	}
+	if err := a.printMatchLogs(ctx, opt, []retrieval.JobResult{res}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("printMatchLogs err = %v, want context.Canceled", err)
 	}
 }

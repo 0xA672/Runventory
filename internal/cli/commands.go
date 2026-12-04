@@ -222,6 +222,7 @@ func (a *App) printLogTail(logPath string, n int) {
 // waiting for every log to reach disk and then re-reading them all: the disk
 // pass disappears and the scan cost hides inside the network wait.
 type findingsScan struct {
+	ctx context.Context
 	opt Options
 	mu  sync.Mutex
 	out map[int64][]inspection.Finding
@@ -229,8 +230,9 @@ type findingsScan struct {
 	sem chan struct{}
 }
 
-func newFindingsScan(opt Options) *findingsScan {
+func newFindingsScan(ctx context.Context, opt Options) *findingsScan {
 	return &findingsScan{
+		ctx: ctx,
 		opt: opt,
 		out: make(map[int64][]inspection.Finding),
 		sem: make(chan struct{}, findingsParallelism(opt)),
@@ -255,7 +257,9 @@ func (f *findingsScan) add(res retrieval.JobResult) {
 		if err != nil {
 			return
 		}
-		fs, err := inspection.StreamErrors(file, 50, inspection.DefaultMaxLineBytes)
+		// A cancelled scan returns partial findings with ctx.Err(); dropping
+		// them is right, because the command is being abandoned.
+		fs, err := inspection.StreamErrors(f.ctx, file, 50, inspection.DefaultMaxLineBytes)
 		file.Close()
 		if err != nil || len(fs) == 0 {
 			return

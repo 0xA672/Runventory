@@ -17,6 +17,7 @@ import (
 	"github.com/0xA672/rnv/internal/cache"
 	"github.com/0xA672/rnv/internal/fsutil"
 	"github.com/0xA672/rnv/internal/github"
+	"github.com/0xA672/rnv/internal/inspection"
 	"github.com/0xA672/rnv/internal/parallel"
 	"github.com/0xA672/rnv/internal/textsafe"
 )
@@ -50,7 +51,10 @@ type Options struct {
 	// OnResult, when set, is called as each job's result becomes available,
 	// while other downloads are still in flight. It is invoked from multiple
 	// goroutines, so it must be safe for concurrent use. The log file it names
-	// is already committed, so the callback may read it.
+	// is already committed, so the callback may read it. No callback fires
+	// after Fetch returns: Fetch waits for every in-flight download (and its
+	// callback) before returning, including on cancellation, so a callback
+	// never races the caller reading the results.
 	OnResult func(JobResult)
 }
 
@@ -93,6 +97,11 @@ type JobResult struct {
 	RetrievedAt time.Time
 	// Path is the cached log file, empty when nothing was stored.
 	Path string
+	// LineIndex is the sparse line index recorded while the log was written
+	// (see inspection.LineIndexBuilder). It lets a chunked scan of a large log
+	// find line-aligned boundaries without a second pass over the file. Empty
+	// for a log cached before the index existed.
+	LineIndex []inspection.LineIndexEntry
 }
 
 // Result is the outcome for a set of jobs. Warnings are derived from the
@@ -178,6 +187,7 @@ func fetchOne(ctx context.Context, c *github.Client, store *cache.Store, repo gi
 		jr.Empty = rec.Bytes == 0
 		jr.RetrievedAt = rec.RetrievedAt
 		jr.Path = logPath
+		jr.LineIndex = rec.LineIndex
 		return jr
 	}
 	// Only a complete retrieval is a cache hit. Anything else (partial, missing,
@@ -253,6 +263,7 @@ func fetchOne(ctx context.Context, c *github.Client, store *cache.Store, repo gi
 	jr.RetrievedAt = time.Now().UTC()
 	jr.Path = store.LogPath(repo, run.ID, attempt, job.ID)
 
+	jr.LineIndex = stats.index
 	rec = cache.LogRecord{
 		JobID:       job.ID,
 		JobName:     job.Name,
@@ -263,6 +274,7 @@ func fetchOne(ctx context.Context, c *github.Client, store *cache.Store, repo gi
 		RetrievedAt: jr.RetrievedAt,
 		FromArchive: jr.FromArchive,
 		BodyETag:    bodyETag,
+		LineIndex:   stats.index,
 	}
 	// The record is written first and the body renamed into place second. That
 	// order makes the intermediate state "record without body", which cache
@@ -294,6 +306,8 @@ type streamStats struct {
 	bytes   int64
 	lines   int
 	limited bool
+	// index is the sparse line index built while the bytes were written.
+	index []inspection.LineIndexEntry
 }
 
 // zipMagicLen is how many bytes identify a ZIP payload.
@@ -373,7 +387,7 @@ func withStagedLog(logDir string, maxBytes int64, produce func(io.Writer) error)
 	}()
 
 	bw := bufio.NewWriterSize(out, 1<<20)
-	counter := &countWriter{w: bw, max: maxBytes}
+	counter := &countWriter{w: bw, max: maxBytes, index: inspection.NewLineIndexBuilder(inspection.LineIndexStep)}
 	if prodErr := produce(counter); prodErr != nil {
 		if errors.Is(prodErr, errTooLarge) {
 			// The cap is a configuration outcome, not a failure to report as a
@@ -396,6 +410,7 @@ func withStagedLog(logDir string, maxBytes int64, produce func(io.Writer) error)
 	complete = true
 	stats.bytes = counter.bytes
 	stats.lines = counter.lineCount()
+	stats.index = counter.index.Entries()
 	return path, stats, nil
 }
 
@@ -441,13 +456,15 @@ var createLogFile = func(dir string) (*os.File, error) {
 
 var errTooLarge = errors.New("log exceeds configured limit")
 
-// countWriter counts bytes and newlines and refuses to exceed max bytes.
+// countWriter counts bytes and newlines, builds the sparse line index, and
+// refuses to exceed max bytes.
 type countWriter struct {
 	w     io.Writer
 	max   int64
 	bytes int64
 	lines int
 	last  byte
+	index *inspection.LineIndexBuilder
 }
 
 // newlineSeq is the needle for counting lines. Declared once so a per-Write
@@ -461,7 +478,11 @@ func (c *countWriter) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	if n > 0 {
 		c.bytes += int64(n)
-		c.lines += bytes.Count(p[:n], newlineSeq)
+		if c.index != nil {
+			c.lines += int(c.index.Add(p[:n]))
+		} else {
+			c.lines += bytes.Count(p[:n], newlineSeq)
+		}
 		c.last = p[n-1]
 	}
 	return n, err

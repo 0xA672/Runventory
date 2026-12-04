@@ -15,12 +15,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/0xA672/rnv/internal/fsutil"
 	"github.com/0xA672/rnv/internal/github"
+	"github.com/0xA672/rnv/internal/inspection"
+	"github.com/0xA672/rnv/internal/parallel"
 )
 
 // Version is part of the on-disk layout. Bumping it invalidates old entries.
@@ -32,7 +35,13 @@ import (
 // cache: two repositories sharing one directory would silently serve each
 // other's runs and logs, the exact cross-contamination this layout prevents.
 // Widening changes the path, so old entries become unreachable and age out.
-const Version = "v4"
+// v5: only an already-canonical component ([a-z0-9._-], no trailing dot, not
+// reserved, within the byte limit) maps to itself; everything else is bound to
+// the original's digest. Case folding is not injective (İ folds to i, the
+// Kelvin sign to k), so the old "lowercase and compare" lossiness test let two
+// distinct names share a directory. The new mapping is injective by
+// construction: identity on the canonical set, name-<digest> elsewhere.
+const Version = "v5"
 
 // Store is a local cache rooted at a directory.
 type Store struct {
@@ -77,7 +86,38 @@ func sanitize(part string) string {
 	return s
 }
 
+// isCanonicalComponent reports whether part is already a safe path component:
+// only [a-z0-9._-], no trailing dot, not a Windows reserved name, and within
+// the byte limit. Such a part maps to itself; anything else is bound to its
+// digest, which is what makes sanitize injective.
+func isCanonicalComponent(part string) bool {
+	if part == "" || len(part) > maxComponentBytes {
+		return false
+	}
+	// Windows silently drops trailing dots, so "repo." and "repo" would
+	// otherwise alias one directory.
+	if strings.HasSuffix(part, ".") {
+		return false
+	}
+	if strings.Trim(part, ".") == "" {
+		// "", ".", ".." and friends name nothing and could traverse.
+		return false
+	}
+	if fsutil.IsWindowsReservedName(part) {
+		return false
+	}
+	for _, r := range part {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.') {
+			return false
+		}
+	}
+	return true
+}
+
 func sanitizeUncached(part string) string {
+	if isCanonicalComponent(part) {
+		return part
+	}
 	var b strings.Builder
 	for _, r := range part {
 		switch {
@@ -85,17 +125,13 @@ func sanitizeUncached(part string) string {
 			r == '-', r == '_', r == '.':
 			b.WriteRune(r)
 		case unicode.IsLetter(r), unicode.IsDigit(r):
-			// Preserve letters and digits outside ASCII: replacing them would
-			// merge distinct repository names into one path component.
+			// Preserve letters and digits outside ASCII in the readable prefix:
+			// the digest suffix is what keeps distinct names apart, not this.
 			b.WriteRune(r)
 		default:
 			b.WriteByte('_')
 		}
 	}
-	// Windows silently drops trailing dots, so "repo." and "repo" would
-	// otherwise alias one directory. Case folding makes a user-supplied --repo
-	// hit the entry the API canonicalised (macOS and Windows default
-	// filesystems are case-insensitive anyway).
 	s := strings.ToLower(strings.TrimRight(b.String(), "."))
 	if strings.Trim(s, ".") == "" {
 		// "", ".", ".." and friends name nothing and could traverse.
@@ -104,14 +140,10 @@ func sanitizeUncached(part string) string {
 	if fsutil.IsWindowsReservedName(s) {
 		s = "_" + s
 	}
-	// The component is either lossy (the sanitized form differs from a plain
-	// lowercased input, so two distinct names could map to it) or too long to
-	// be a safe path element. Binding it to the original's digest keeps the
-	// mapping injective and every component within filesystem limits.
-	if s != strings.ToLower(part) || len(s) > maxComponentBytes {
-		return shortenWithHash(s, shortHash(part))
-	}
-	return s
+	// The component is not already canonical, so it is bound to the original's
+	// digest: two distinct names can never share a directory, and every
+	// component stays within filesystem limits.
+	return shortenWithHash(s, shortHash(part))
 }
 
 const (
@@ -300,6 +332,11 @@ type LogRecord struct {
 	// answer 304 instead of transferring the archive again. Empty when the
 	// server offered none, in which case retrieval simply re-downloads.
 	BodyETag string `json:"body_etag,omitempty"`
+	// LineIndex is the sparse line index of the stored body, recorded while it
+	// was downloaded. A chunked scan uses it to find line-aligned boundaries
+	// without a second pass over the log. Absent in records written before the
+	// index existed, and for a log that was never indexed.
+	LineIndex []inspection.LineIndexEntry `json:"line_index,omitempty"`
 }
 
 // LogDir is the directory holding cached job logs and records.
@@ -575,7 +612,12 @@ func (s *Store) scanRuns(runsDir string, owners []os.DirEntry) ([]runMeta, prune
 				}
 				scan.orphans += orphans
 				scan.orphanBytes += orphanBytes
-				meta := runMeta{path: e.Path, size: e.Size - orphanBytes, files: e.Files - orphans, at: e.At}
+				// The snapshot was written after that prune's own sweep, so it
+				// does not contain the body just swept and must not have its
+				// bytes taken off again; doing so under-reported the run, and
+				// with it `cache info`. The index is user-writable, so a
+				// negative entry is still clamped rather than trusted.
+				meta := runMeta{path: e.Path, size: e.Size, files: e.Files, at: e.At}
 				if meta.size < 0 {
 					meta.size = 0
 				}
@@ -591,10 +633,44 @@ func (s *Store) scanRuns(runsDir string, owners []os.DirEntry) ([]runMeta, prune
 	return runs, scan, err
 }
 
-// walkRuns scans every run directory on disk. It is the authoritative path and
-// the one that rebuilds the index after a mismatch.
-func (s *Store) walkRuns(runsDir string, owners []os.DirEntry, scan *pruneScan) ([]runMeta, error) {
-	var runs []runMeta
+// parallelFor calls fn for every index in [0, n) on at most
+// parallel.Workers(0) goroutines and returns once all of them have finished.
+// Indices are handed out from a shared counter, so a slow item does not stall
+// the others. Each call must only write to the slot for its own index;
+// wg.Wait establishes the happens-before edge for the caller's reads.
+func parallelFor(n int, fn func(i int)) {
+	workers := parallel.Workers(0)
+	if workers > n {
+		workers = n
+	}
+	if workers <= 1 {
+		for i := 0; i < n; i++ {
+			fn(i)
+		}
+		return
+	}
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= n {
+					return
+				}
+				fn(i)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// runDirs lists every run directory under runsDir, in the order a serial walk
+// visits them. unreadable counts the owner and repo directories that could not
+// be listed.
+func runDirs(runsDir string, owners []os.DirEntry) (dirs []string, unreadable int) {
 	for _, owner := range owners {
 		if !owner.IsDir() {
 			continue
@@ -602,7 +678,7 @@ func (s *Store) walkRuns(runsDir string, owners []os.DirEntry, scan *pruneScan) 
 		ownerDir := filepath.Join(runsDir, owner.Name())
 		repos, err := os.ReadDir(ownerDir)
 		if err != nil {
-			scan.skipped++
+			unreadable++
 			continue
 		}
 		for _, repo := range repos {
@@ -612,36 +688,72 @@ func (s *Store) walkRuns(runsDir string, owners []os.DirEntry, scan *pruneScan) 
 			repoDir := filepath.Join(ownerDir, repo.Name())
 			entries, err := os.ReadDir(repoDir)
 			if err != nil {
-				scan.skipped++
+				unreadable++
 				continue
 			}
 			for _, entry := range entries {
 				if !entry.IsDir() {
 					continue
 				}
-				dir := filepath.Join(repoDir, entry.Name())
-				orphans, orphanBytes, err := sweepOrphanBodies(dir)
-				if err != nil {
-					scan.skipped++
-					continue
-				}
-				scan.orphans += orphans
-				scan.orphanBytes += orphanBytes
-				meta, err := scanRun(dir)
-				if err != nil {
-					scan.skipped++
-					continue
-				}
-				meta.size -= orphanBytes
-				if meta.size < 0 {
-					meta.size = 0
-				}
-				meta.files -= orphans
-				if meta.files < 0 {
-					meta.files = 0
-				}
-				runs = append(runs, meta)
+				dirs = append(dirs, filepath.Join(repoDir, entry.Name()))
 			}
+		}
+	}
+	return dirs, unreadable
+}
+
+// walkRuns scans every run directory on disk. It is the authoritative path and
+// the one that rebuilds the index after a mismatch.
+//
+// The run directories are visited concurrently: a shared cache holds thousands
+// of them, and each one costs a directory walk plus a stat per file, so the
+// serial version is latency-bound on the filesystem. Results are merged in
+// directory order, so the run list, the orphan totals and the skipped count are
+// exactly what the serial walk produced. Each worker only touches the run
+// directory it was given, which is what makes the orphan sweep safe to run
+// concurrently: deletions in one run directory cannot affect another.
+func (s *Store) walkRuns(runsDir string, owners []os.DirEntry, scan *pruneScan) ([]runMeta, error) {
+	dirs, unreadable := runDirs(runsDir, owners)
+	scan.skipped += unreadable
+	if len(dirs) == 0 {
+		return nil, nil
+	}
+	type outcome struct {
+		meta        runMeta
+		orphans     int
+		orphanBytes int64
+		skipped     int
+		ok          bool
+	}
+	out := make([]outcome, len(dirs))
+	parallelFor(len(dirs), func(i int) {
+		dir := dirs[i]
+		orphans, orphanBytes, err := sweepOrphanBodies(dir)
+		if err != nil {
+			out[i].skipped = 1
+			return
+		}
+		// Counted before the scan, exactly as the serial walk did: a run whose
+		// scan fails still reports the orphans its sweep removed.
+		out[i].orphans, out[i].orphanBytes = orphans, orphanBytes
+		// scanRun measures the directory after the sweep, so its totals are
+		// already the run without the swept bodies; those are reported through
+		// scan.orphans and scan.orphanBytes. Taking them off a second time made
+		// every pruned run, and the index written from it, smaller than disk.
+		meta, err := scanRun(dir)
+		if err != nil {
+			out[i].skipped = 1
+			return
+		}
+		out[i].meta, out[i].ok = meta, true
+	})
+	runs := make([]runMeta, 0, len(dirs))
+	for _, o := range out {
+		scan.orphans += o.orphans
+		scan.orphanBytes += o.orphanBytes
+		scan.skipped += o.skipped
+		if o.ok {
+			runs = append(runs, o.meta)
 		}
 	}
 	return runs, nil
@@ -982,37 +1094,28 @@ func (s *Store) Info() (Info, error) {
 		}
 		return info, nil
 	}
-	for _, owner := range owners {
-		if !owner.IsDir() {
+	// The same concurrent walk Prune uses: the run directories are sized in
+	// parallel and the totals merged in directory order, so Files, Bytes and
+	// Errors are what the serial walk reported.
+	dirs, _ := runDirs(runsDir, owners)
+	type size struct {
+		files int
+		bytes int64
+		err   bool
+	}
+	sizes := make([]size, len(dirs))
+	parallelFor(len(dirs), func(i int) {
+		files, bytes, err := fsutil.DirSize(dirs[i])
+		sizes[i] = size{files: files, bytes: bytes, err: err != nil}
+	})
+	info.Runs = len(dirs)
+	for _, sz := range sizes {
+		if sz.err {
+			info.Errors++
 			continue
 		}
-		repos, err := os.ReadDir(filepath.Join(runsDir, owner.Name()))
-		if err != nil {
-			continue
-		}
-		for _, repo := range repos {
-			if !repo.IsDir() {
-				continue
-			}
-			repoDir := filepath.Join(runsDir, owner.Name(), repo.Name())
-			runs, err := os.ReadDir(repoDir)
-			if err != nil {
-				continue
-			}
-			for _, run := range runs {
-				if !run.IsDir() {
-					continue
-				}
-				info.Runs++
-				files, bytes, err := fsutil.DirSize(filepath.Join(repoDir, run.Name()))
-				if err != nil {
-					info.Errors++
-					continue
-				}
-				info.Files += files
-				info.Bytes += bytes
-			}
-		}
+		info.Files += sz.files
+		info.Bytes += sz.bytes
 	}
 	return info, nil
 }

@@ -279,7 +279,10 @@ func (c *Client) doJSONConditional(ctx context.Context, method, path string, out
 		}
 		copyHeader(hdr, resp.Header)
 		if resp.StatusCode == http.StatusNotModified {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<10))
+			// Drain the whole body: a 304 is tiny by protocol intent, and a
+			// partially drained body forces Go to discard the keep-alive
+			// connection, costing a reconnect on every later request.
+			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			return true, nil
 		}
@@ -445,15 +448,39 @@ func (c *Client) ListRuns(ctx context.Context, repo Repo, f RunFilter) ([]Run, e
 	if limit < 2 {
 		return filterByWorkflow(all, f.Workflow), nil
 	}
-	if _, hasLink := linkRelNext(hdr); hasLink {
-		rest, err := c.listRunsLinked(ctx, pagePath, 2, limit)
+	// The warm-up page used a smaller per_page, so its page numbers do not line
+	// up with the full-size pages that follow: page 2 at per_page=100 starts at
+	// item 101, not 31, and items 31-100 would never be fetched. Re-fetch page
+	// 1 at the full size and keep only the items past the warm-up window, so
+	// every later page aligns with per_page=listPerPage. A server that ignores
+	// per_page returns the same warm-up items here, the slice is empty, and the
+	// listing stays warm-up-only rather than erroring.
+	var full runsPage
+	fullHdr := make(http.Header)
+	if err := c.doJSONHeader(ctx, http.MethodGet, pagePath(1, listPerPage), &full, fullHdr); err != nil {
+		return nil, err
+	}
+	if n := len(full.WorkflowRuns); n > warmupPageSize {
+		all = append(all, full.WorkflowRuns[warmupPageSize:]...)
+	}
+	if len(full.WorkflowRuns) < listPerPage {
+		// The full-size first page is short: this is the whole listing.
+		return filterByWorkflow(all, f.Workflow), nil
+	}
+	// From here on the full-size page's pagination signals are authoritative.
+	pr, hdr = full, fullHdr
+	if pr.TotalCount > 0 {
+		// total_count makes the page count exact, so the remaining pages are
+		// fetched concurrently and reassembled by page number. The Link walk is
+		// the fallback for a server that does not report total_count.
+		pages := pageCount(pr.TotalCount, len(all), limit)
+		rest, err := c.listRunsParallel(ctx, pagePath, 2, pages)
 		if err != nil {
 			return nil, err
 		}
 		all = append(all, rest...)
-	} else if pr.TotalCount > 0 {
-		pages := pageCount(pr.TotalCount, len(all), limit)
-		rest, err := c.listRunsParallel(ctx, pagePath, 2, pages)
+	} else if _, hasLink := linkRelNext(hdr); hasLink {
+		rest, err := c.listRunsLinked(ctx, pagePath, 2, limit)
 		if err != nil {
 			return nil, err
 		}

@@ -27,11 +27,62 @@ func testClient(t *testing.T, base string) *Client {
 	return c
 }
 
+// makeRuns builds n run JSON objects with ids 1..n, newest first.
+func makeRuns(n int) []string {
+	runs := make([]string, 0, n)
+	for i := 1; i <= n; i++ {
+		runs = append(runs, fmt.Sprintf(`{"id":%d,"name":"ci"}`, i))
+	}
+	return runs
+}
+
+// serveRunsPage writes one faithful page of a run listing: the slice for the
+// request's page/per_page, the way the real API slices. A fake that ignores
+// the query parameters returns the same page for every request and hides
+// pagination bugs — in particular a warm-up page whose numbering does not line
+// up with the full-size pages that follow, which silently drops items.
+//
+// link controls the Link header: "next" advertises rel="next" while more
+// pages remain and rel="prev" on the last page; "" sends no Link header.
+// totalCount is the reported total_count; -1 omits it entirely.
+func serveRunsPage(w http.ResponseWriter, r *http.Request, runs []string, link string, totalCount int) {
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	perPage, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
+	if page < 1 {
+		page = 1
+	}
+	if perPage < 1 {
+		perPage = 30
+	}
+	start := (page - 1) * perPage
+	end := start + perPage
+	if start > len(runs) {
+		start = len(runs)
+	}
+	if end > len(runs) {
+		end = len(runs)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if link != "" {
+		if end < len(runs) {
+			w.Header().Set("Link", fmt.Sprintf(`<%s?page=%d&per_page=%d>; rel="next"`, r.URL.Path, page+1, perPage))
+		} else {
+			w.Header().Set("Link", fmt.Sprintf(`<%s?page=%d&per_page=%d>; rel="prev"`, r.URL.Path, page-1, perPage))
+		}
+	}
+	if totalCount < 0 {
+		io.WriteString(w, `{"workflow_runs":[`+strings.Join(runs[start:end], ",")+`]}`)
+		return
+	}
+	io.WriteString(w, fmt.Sprintf(`{"total_count":%d,"workflow_runs":[%s]}`, totalCount, strings.Join(runs[start:end], ",")))
+}
+
 func TestListRunsPagination(t *testing.T) {
 	var (
 		mu    sync.Mutex
 		pages []string
 	)
+	runs := makeRuns(32)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("Authorization"); got != "Bearer test-token" {
 			t.Errorf("authorization = %q", got)
@@ -39,52 +90,72 @@ func TestListRunsPagination(t *testing.T) {
 		if r.Header.Get("X-GitHub-Api-Version") == "" {
 			t.Error("missing API version header")
 		}
-		page := r.URL.Query().Get("page")
 		mu.Lock()
-		pages = append(pages, page)
+		pages = append(pages, r.URL.Query().Get("page"))
 		mu.Unlock()
-		// The listing starts with a small warm-up page and only asks for 100
-		// per page when it needs more, so the fake must honour per_page to be
-		// a faithful server: a page shorter than requested is the last one.
-		perPage, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
-		w.Header().Set("Content-Type", "application/json")
-		if page == "1" && perPage == 30 {
-			// A full warm-up page: the client must ask for more.
-			runs := make([]string, 0, 30)
-			for i := 1; i <= 30; i++ {
-				runs = append(runs, fmt.Sprintf(
-					`{"id":%d,"head_sha":"a%d","head_branch":"main","conclusion":"success","created_at":"2026-01-01T00:00:%02dZ"}`, i, i, i))
-			}
-			io.WriteString(w, `{"total_count":32,"workflow_runs":[`+strings.Join(runs, ",")+`]}`)
-			return
-		}
-		if page == "2" {
-			// The tail: 2 of 32 runs on the second page. A short page ends
-			// pagination even though total_count is larger than one page.
-			io.WriteString(w, `{"total_count":32,"workflow_runs":[
-				{"id":31,"head_sha":"a31","head_branch":"main","conclusion":"success","created_at":"2026-01-02T00:00:31Z"},
-				{"id":32,"head_sha":"a32","head_branch":"main","conclusion":"success","created_at":"2026-01-02T00:00:32Z"}]}`)
-			return
-		}
-		io.WriteString(w, `{"total_count":32,"workflow_runs":[]}`)
+		serveRunsPage(w, r, runs, "", 32)
 	}))
 	defer srv.Close()
 
 	c := testClient(t, srv.URL)
-	runs, err := c.ListRuns(context.Background(), Repo{Owner: "o", Name: "r"}, RunFilter{})
+	got, err := c.ListRuns(context.Background(), Repo{Owner: "o", Name: "r"}, RunFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(runs) != 32 {
-		t.Fatalf("got %d runs, want 32 (pages %v)", len(runs), pages)
+	if len(got) != 32 {
+		t.Fatalf("got %d runs, want 32 (pages %v)", len(got), pages)
 	}
-	for i, r := range runs {
+	for i, r := range got {
 		if want := int64(i + 1); r.ID != want {
 			t.Fatalf("run %d has id %d, want %d (page order must be preserved)", i, r.ID, want)
 		}
 	}
+	// The warm-up page plus its full-size re-fetch of page 1: the re-fetched
+	// page is short (32 < 100), so pagination ends without a page-2 request.
 	if len(pages) != 2 {
-		t.Fatalf("pages = %v, want the warm-up page plus one more", pages)
+		t.Fatalf("pages = %v, want the warm-up page plus its full-size re-fetch", pages)
+	}
+}
+
+// A listing longer than the warm-up page must return every run through each
+// continuation path. The warm-up page (per_page=30) and the full-size pages
+// (per_page=100) number differently, so a client that pages from the warm-up
+// offset silently drops items 31-100; a faithful server exposes that.
+func TestListRuns120RunsAllPaths(t *testing.T) {
+	runs := makeRuns(120)
+	cases := []struct {
+		name       string
+		link       string
+		totalCount int
+	}{
+		// total_count is preferred whenever it is reported, so the Link walk is
+		// exercised by the cases that omit it.
+		{"link+total_count", "next", 120},
+		{"total_count", "", 120},
+		{"link", "next", -1},
+		{"fallback", "", -1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				serveRunsPage(w, r, runs, tc.link, tc.totalCount)
+			}))
+			defer srv.Close()
+			c := testClient(t, srv.URL)
+			c.MaxPages = 10
+			got, err := c.ListRuns(context.Background(), Repo{Owner: "o", Name: "r"}, RunFilter{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 120 {
+				t.Fatalf("got %d runs, want 120", len(got))
+			}
+			for i, r := range got {
+				if want := int64(i + 1); r.ID != want {
+					t.Fatalf("run %d has id %d, want %d", i, r.ID, want)
+				}
+			}
+		})
 	}
 }
 
@@ -495,102 +566,121 @@ func TestDownloadJobLogReadsSlowBody(t *testing.T) {
 	}
 }
 
-// Pagination stops when Link says there is no next page, even if total_count
-// is inconsistent with what was returned.
+// Pagination stops when Link says there is no next page. Link is the
+// termination signal when the server does not report total_count; with a
+// total_count the page count is exact and the pages are fetched concurrently,
+// which must still end on the first short page when total_count overstates
+// the listing.
 func TestListRunsStopsWhenLinkHasNoNext(t *testing.T) {
-	var calls int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&calls, 1)
-		// The server always sends a full 100-item page but advertises no next
-		// page from the second one on, so only Link can stop the client:
-		// total_count keeps claiming more, and the pages stay full.
-		page := r.URL.Query().Get("page")
-		runs := make([]string, 0, 100)
-		for i := 0; i < 100; i++ {
-			runs = append(runs, fmt.Sprintf(`{"id":%s%03d,"name":"ci"}`, page, i))
-		}
-		if page == "1" {
-			w.Header().Set("Link", `</x?page=3>; rel="next"`)
-		} else {
-			// A Link header without rel="next" means this is the last page,
-			// even though total_count disagrees and the page is full.
-			w.Header().Set("Link", `</x?page=1>; rel="prev"`)
-		}
-		io.WriteString(w, `{"total_count":9999,"workflow_runs":[`+strings.Join(runs, ",")+`]}`)
-	}))
-	defer srv.Close()
-	c := testClient(t, srv.URL)
-	c.MaxPages = 5
-	runs, err := c.ListRuns(context.Background(), Repo{Owner: "o", Name: "r"}, RunFilter{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The warm-up page holds 100 runs and the continuation page 100 more; the
-	// continuation stops after the first page because Link says so.
-	if len(runs) != 200 || atomic.LoadInt32(&calls) != 2 {
-		t.Fatalf("runs = %d calls = %d", len(runs), calls)
+	runs := makeRuns(250)
+	for _, tc := range []struct {
+		name       string
+		totalCount string
+		wantRuns   int
+		wantCalls  int32
+	}{
+		// Warm-up (30) + full-size page 1 (100) + page 2 (100); the walk stops
+		// after page 2 because Link says so, although the page is full.
+		{"link only", "", 200, 3},
+		// total_count claims 9999 but only 250 runs exist: the concurrent
+		// fetch is bounded by the page cap and ends at the first short page,
+		// so every run is still returned.
+		{"inflated total_count", `"total_count":9999,`, 250, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				atomic.AddInt32(&calls, 1)
+				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+				perPage, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
+				if perPage < 1 {
+					perPage = 30
+				}
+				start := (page - 1) * perPage
+				end := start + perPage
+				if start > len(runs) {
+					start = len(runs)
+				}
+				if end > len(runs) {
+					end = len(runs)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if page == 1 {
+					w.Header().Set("Link", `</x?page=2>; rel="next"`)
+				} else {
+					// A Link header without rel="next" means this is the last
+					// page, even though the page is full.
+					w.Header().Set("Link", `</x?page=1>; rel="prev"`)
+				}
+				io.WriteString(w, `{`+tc.totalCount+`"workflow_runs":[`+strings.Join(runs[start:end], ",")+`]}`)
+			}))
+			defer srv.Close()
+			c := testClient(t, srv.URL)
+			c.MaxPages = 5
+			got, err := c.ListRuns(context.Background(), Repo{Owner: "o", Name: "r"}, RunFilter{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != tc.wantRuns || atomic.LoadInt32(&calls) != tc.wantCalls {
+				t.Fatalf("runs = %d calls = %d, want %d runs and %d calls", len(got), atomic.LoadInt32(&calls), tc.wantRuns, tc.wantCalls)
+			}
+		})
 	}
 }
 
-// With no Link header, total_count bounds the page count exactly, so the
-// remaining pages are fetched concurrently. The responses must still be
-// reassembled in page order.
+// total_count bounds the page count exactly, so the remaining pages are
+// fetched concurrently, whether or not the server also sends a Link header.
+// The responses must still be reassembled in page order.
 func TestListRunsParallelPagesKeepOrder(t *testing.T) {
-	const total = 230 // 30 on the warm-up page + 200 more, i.e. 3 pages
-	var (
-		mu       sync.Mutex
-		inFlight int
-		maxSeen  int
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		page := r.URL.Query().Get("page")
-		mu.Lock()
-		inFlight++
-		if inFlight > maxSeen {
-			maxSeen = inFlight
-		}
-		mu.Unlock()
-		// Hold the response briefly so overlapping requests are observable.
-		time.Sleep(20 * time.Millisecond)
-		mu.Lock()
-		inFlight--
-		mu.Unlock()
+	const total = 230 // 100 on the full-size first page + 130 more, i.e. 3 pages
+	runs := makeRuns(total)
+	for _, tc := range []struct {
+		name string
+		link string
+	}{
+		{"no link", ""},
+		{"link and total_count", "next"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu       sync.Mutex
+				inFlight int
+				maxSeen  int
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				inFlight++
+				if inFlight > maxSeen {
+					maxSeen = inFlight
+				}
+				mu.Unlock()
+				// Hold the response briefly so overlapping requests are observable.
+				time.Sleep(20 * time.Millisecond)
+				mu.Lock()
+				inFlight--
+				mu.Unlock()
+				serveRunsPage(w, r, runs, tc.link, total)
+			}))
+			defer srv.Close()
 
-		if page == "1" {
-			runs := make([]string, 0, 30)
-			for i := 1; i <= 30; i++ {
-				runs = append(runs, fmt.Sprintf(`{"id":%d,"name":"ci"}`, i))
+			c := testClient(t, srv.URL)
+			c.MaxPages = 10
+			got, err := c.ListRuns(context.Background(), Repo{Owner: "o", Name: "r"}, RunFilter{})
+			if err != nil {
+				t.Fatal(err)
 			}
-			io.WriteString(w, fmt.Sprintf(`{"total_count":%d,"workflow_runs":[%s]}`, total, strings.Join(runs, ",")))
-			return
-		}
-		// Pages 2 and 3 hold 100 runs each, in page order.
-		p, _ := strconv.Atoi(page)
-		first := 30 + (p-2)*100 + 1
-		runs := make([]string, 0, 100)
-		for i := first; i < first+100; i++ {
-			runs = append(runs, fmt.Sprintf(`{"id":%d,"name":"ci"}`, i))
-		}
-		io.WriteString(w, fmt.Sprintf(`{"total_count":%d,"workflow_runs":[%s]}`, total, strings.Join(runs, ",")))
-	}))
-	defer srv.Close()
-
-	c := testClient(t, srv.URL)
-	c.MaxPages = 10
-	runs, err := c.ListRuns(context.Background(), Repo{Owner: "o", Name: "r"}, RunFilter{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(runs) != total {
-		t.Fatalf("got %d runs, want %d", len(runs), total)
-	}
-	for i, r := range runs {
-		if want := int64(i + 1); r.ID != want {
-			t.Fatalf("run %d has id %d, want %d: page order was not preserved", i, r.ID, want)
-		}
-	}
-	if maxSeen < 2 {
-		t.Fatalf("max concurrent page requests = %d, want overlapping work", maxSeen)
+			if len(got) != total {
+				t.Fatalf("got %d runs, want %d", len(got), total)
+			}
+			for i, r := range got {
+				if want := int64(i + 1); r.ID != want {
+					t.Fatalf("run %d has id %d, want %d: page order was not preserved", i, r.ID, want)
+				}
+			}
+			if maxSeen < 2 {
+				t.Fatalf("max concurrent page requests = %d, want overlapping work", maxSeen)
+			}
+		})
 	}
 }
 
@@ -598,31 +688,23 @@ func TestListRunsParallelPagesKeepOrder(t *testing.T) {
 // on the first short page rather than looping to the page cap.
 func TestListRunsWithoutLinkOrTotalCountStops(t *testing.T) {
 	var calls int32
+	runs := makeRuns(warmupPageSize + 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&calls, 1)
-		page := r.URL.Query().Get("page")
-		if page == "1" {
-			runs := make([]string, 0, warmupPageSize)
-			for i := 1; i <= warmupPageSize; i++ {
-				runs = append(runs, fmt.Sprintf(`{"id":%d,"name":"ci"}`, i))
-			}
-			io.WriteString(w, `{"workflow_runs":[`+strings.Join(runs, ",")+`]}`)
-			return
-		}
-		io.WriteString(w, `{"workflow_runs":[{"id":999,"name":"ci"}]}`)
+		serveRunsPage(w, r, runs, "", -1)
 	}))
 	defer srv.Close()
 	c := testClient(t, srv.URL)
 	c.MaxPages = 10
-	runs, err := c.ListRuns(context.Background(), Repo{Owner: "o", Name: "r"}, RunFilter{})
+	got, err := c.ListRuns(context.Background(), Repo{Owner: "o", Name: "r"}, RunFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(runs) != warmupPageSize+1 {
-		t.Fatalf("got %d runs, want %d", len(runs), warmupPageSize+1)
+	if len(got) != warmupPageSize+1 {
+		t.Fatalf("got %d runs, want %d", len(got), warmupPageSize+1)
 	}
 	if n := atomic.LoadInt32(&calls); n != 2 {
-		t.Fatalf("calls = %d, want 2 (the short page must end the walk)", n)
+		t.Fatalf("calls = %d, want 2 (warm-up plus full-size re-fetch; the short page ends it)", n)
 	}
 }
 

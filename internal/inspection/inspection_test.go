@@ -173,6 +173,59 @@ func TestPrefilterEngagesOnlyWithLiteralPrefix(t *testing.T) {
 	}
 }
 
+// P3: a pattern that is exactly a plain literal must bypass the engine entirely
+// (literalOnly), and a pattern that is not must keep it. The bypass is sound
+// only because regexp's LiteralPrefix complete bool guarantees every match is
+// precisely the literal; the firstLiteral fallback carries no such guarantee and
+// must never set literalOnly. Parity with the engine is checked on a corpus
+// laden with metacharacters, so a literal like `a\.b` is matched as text.
+func TestCompleteLiteralBypass(t *testing.T) {
+	corpus := []string{
+		"", "error", "error: boom", "ERROR", "Error: mixed", "timeout",
+		"timeout after 30s", "npm ERR! code ELIFECYCLE", "npm err! lower",
+		"a.b", "aXb", "a\\.b", "ab", "fail", "failed to connect", "FAIL",
+		"prefix error suffix", "err", "errors everywhere", "  error: indented",
+		"(?:error)", "error|fail", "xerrorx", "step error", "panic: runtime",
+	}
+	complete := []string{"error", "timeout", "npm ERR!", `a\.b`, "(?:error)", "fail", "ERROR"}
+	notComplete := []string{"^error", "(?i)error", "error|fail", "err.*", `\d+`, "fail(ed|ure)?", "[Ee]rror", "error: \\w+"}
+	for _, src := range complete {
+		opt := FilterOptions{Pattern: regexp.MustCompile(src)}.Prepared()
+		if !opt.literalOnly {
+			t.Fatalf("complete literal %q did not engage the bypass", src)
+		}
+	}
+	for _, src := range notComplete {
+		opt := FilterOptions{Pattern: regexp.MustCompile(src)}.Prepared()
+		if opt.literalOnly {
+			t.Fatalf("non-literal %q engaged the bypass, which is unsound", src)
+		}
+	}
+	// Parity: bypass and engine agree on every line, both match paths.
+	for _, src := range append(append([]string(nil), complete...), notComplete...) {
+		re := regexp.MustCompile(src)
+		opt := FilterOptions{Pattern: re}.Prepared()
+		for _, line := range corpus {
+			want := re.MatchString(line)
+			if got := opt.matchText(line); got != want {
+				t.Fatalf("matchText(%q, %q) = %v, engine = %v", src, line, got, want)
+			}
+			if got := opt.matchBytes([]byte(line)); got != want {
+				t.Fatalf("matchBytes(%q, %q) = %v, engine = %v", src, line, got, want)
+			}
+		}
+	}
+	// The caller-supplied Literal override is orthogonal and still validated:
+	// a Literal that is not the quoted form of Pattern is dropped, not trusted.
+	opt := FilterOptions{Pattern: regexp.MustCompile(`a\.b`), Literal: []byte("a.b")}.Prepared()
+	if opt.literalOnly {
+		t.Fatal("a caller-supplied Literal must not set the derived literalOnly flag")
+	}
+	if !opt.matchText("a.b") || opt.matchText("aXb") {
+		t.Fatal("Literal override matched incorrectly")
+	}
+}
+
 // A top-level alternation of literals is matched by byte search instead of the
 // engine, which is the common `--grep "error|fail|panic"` case. The extraction is
 // structural: every form whose meaning is not exactly "contains one of these"

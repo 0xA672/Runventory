@@ -9,7 +9,10 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/0xA672/rnv/internal/parallel"
 )
 
 // DefaultBaseURL is the public GitHub API endpoint.
@@ -38,6 +41,13 @@ type Client struct {
 	MaxPages int
 	// Logf receives diagnostics; nil discards them.
 	Logf func(format string, args ...any)
+
+	// downloadOnce/downloadDefault lazily build the shared download client when
+	// DownloadHTTP is nil, so concurrent downloads reuse one connection pool
+	// instead of paying a fresh TCP+TLS handshake per log. A Client must not be
+	// copied after first use (the once must not be copied).
+	downloadOnce    sync.Once
+	downloadDefault *http.Client
 }
 
 // NewClient returns a client for the given token (possibly empty).
@@ -62,7 +72,12 @@ func NewClient(token string) *Client {
 func newDownloadHTTPClient() *http.Client {
 	return &http.Client{
 		Transport: &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
+			Proxy: http.ProxyFromEnvironment,
+			// Hold at least one idle connection per concurrent download so a
+			// many-job run reuses connections to the storage host instead of
+			// handshaking per log. The default (2) would throttle reuse below the
+			// retrieval concurrency.
+			MaxIdleConnsPerHost:   parallel.Max,
 			ResponseHeaderTimeout: 30 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			IdleConnTimeout:       90 * time.Second,
@@ -366,13 +381,16 @@ func (c *Client) httpClient() *http.Client {
 	return &http.Client{Timeout: 120 * time.Second, CheckRedirect: checkRedirect}
 }
 
-// downloadClient returns the client used for log bodies. It is created once in
-// NewClient so concurrent downloads share a connection pool.
+// downloadClient returns the client used for log bodies. NewClient builds it
+// once; a Client constructed without DownloadHTTP gets one lazily, under a once,
+// so concurrent downloads still share a single connection pool rather than
+// constructing a fresh transport (and paying a fresh TCP+TLS handshake) per call.
 func (c *Client) downloadClient() *http.Client {
 	if c.DownloadHTTP != nil {
 		return c.DownloadHTTP
 	}
-	return newDownloadHTTPClient()
+	c.downloadOnce.Do(func() { c.downloadDefault = newDownloadHTTPClient() })
+	return c.downloadDefault
 }
 
 func (c *Client) repoPath(repo Repo) string {
@@ -474,6 +492,12 @@ func (c *Client) ListRuns(ctx context.Context, repo Repo, f RunFilter) ([]Run, e
 		// fetched concurrently and reassembled by page number. The Link walk is
 		// the fallback for a server that does not report total_count.
 		pages := pageCount(pr.TotalCount, len(all), limit)
+		// Hitting the cap with more runs reported is a silent truncation of the
+		// listing; say so, mirroring the inspection package's CapApplied signal,
+		// so a user knows to narrow the filter or raise MaxPages.
+		if pr.TotalCount > len(all)+(pages-1)*listPerPage {
+			c.logf("run listing reached the %d-page cap; the server reports %d runs, more may exist (narrow the filter or raise MaxPages)", limit, pr.TotalCount)
+		}
 		rest, err := c.listRunsParallel(ctx, pagePath, 2, pages)
 		if err != nil {
 			return nil, err
@@ -717,6 +741,9 @@ func (c *Client) ListJobs(ctx context.Context, repo Repo, runID int64, attempt i
 		return all, nil
 	}
 	pages := pageCount(jp.TotalCount, len(all), limit)
+	if jp.TotalCount > len(all)+(pages-1)*listPerPage {
+		c.logf("job listing reached the %d-page cap; the server reports %d jobs, more may exist (raise MaxPages)", limit, jp.TotalCount)
+	}
 	if pages > 1 {
 		rest, err := c.listJobsParallel(ctx, pagePath, 2, pages)
 		if err != nil {

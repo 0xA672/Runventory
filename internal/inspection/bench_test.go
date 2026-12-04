@@ -85,6 +85,27 @@ func benchStreamErrors(b *testing.B, size int) {
 
 func BenchmarkStreamErrors16MiB(b *testing.B) { benchStreamErrors(b, 16<<20) }
 
+// BenchmarkStreamErrorsParallel16MiB measures the chunked extraction against the
+// serial benchmark on the same log, with the cached index built once outside the
+// timer (as retrieval records it during the download).
+func BenchmarkStreamErrorsParallel16MiB(b *testing.B) {
+	data := synthLog(16 << 20)
+	index := buildIndex(data, LineIndexStep, nil)
+	size := int64(len(data))
+	b.SetBytes(size)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, _, err := StreamErrorsParallel(context.Background(), bytes.NewReader(data), size, 8, 0, DefaultMaxLineBytes, index)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(out) == 0 {
+			b.Fatal("no findings")
+		}
+	}
+}
+
 func BenchmarkStreamFilterGrep16MiB(b *testing.B) {
 	data := synthLog(16 << 20)
 	opt := FilterOptions{Pattern: regexp.MustCompile(`FAIL`), Context: 2}

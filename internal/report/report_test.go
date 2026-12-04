@@ -92,6 +92,38 @@ func TestBuildReportFields(t *testing.T) {
 	}
 }
 
+// A4: a scan that truncated over-long lines surfaces a warning so a job with no
+// findings is not read as a clean log; the retrieval timestamp is exposed so a
+// cached result's staleness is visible.
+func TestBuildReportTruncationWarning(t *testing.T) {
+	resolved, jobs, results := fixture(t)
+	rep := Build(Input{
+		Resolved:       resolved,
+		Jobs:           jobs,
+		Results:        results,
+		TruncatedLines: map[int64]int{11: 3},
+		Now:            time.Date(2026, 10, 5, 13, 0, 0, 0, time.UTC),
+	})
+	var found bool
+	for _, w := range rep.Warnings {
+		if strings.Contains(w, "test-windows") && strings.Contains(w, "3 line(s)") && strings.Contains(w, "prefix") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("truncation warning missing: %#v", rep.Warnings)
+	}
+	// A job with no truncation gets no such warning.
+	for _, w := range rep.Warnings {
+		if strings.Contains(w, "test-linux") && strings.Contains(w, "prefix") {
+			t.Fatalf("unexpected truncation warning for a clean job: %q", w)
+		}
+	}
+	if rep.Jobs[0].LogRetrievedAt == "" {
+		t.Fatalf("LogRetrievedAt not populated: %#v", rep.Jobs[0])
+	}
+}
+
 func TestReportJSONShape(t *testing.T) {
 	data, err := buildFixture(t).JSON()
 	if err != nil {

@@ -11,6 +11,7 @@ import (
 	"regexp/syntax"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 )
@@ -23,17 +24,34 @@ type Line struct {
 
 // SplitLines splits log content into lines without dropping or rewriting
 // content. A trailing newline does not create an extra empty line.
+//
+// The content is copied to a string once (the caller's buffer is not aliased,
+// so a later mutation of content cannot corrupt the returned Text), and every
+// line's Text is a substring of that single copy. Counting newlines first sizes
+// the result exactly, so the split neither grows the slice nor builds the
+// intermediate []string of headers that strings.Split would. The zero-copy
+// unsafe.String variant is deliberately not used: it would alias the caller's
+// buffer, and the in-memory path is second-order to the streaming path the CLI
+// uses, so the safety is worth more than the one copy.
 func SplitLines(content []byte) []Line {
 	if len(content) == 0 {
 		return nil
 	}
-	parts := strings.Split(string(content), "\n")
-	if len(parts) > 0 && parts[len(parts)-1] == "" {
-		parts = parts[:len(parts)-1]
+	s := string(content)
+	n := bytes.Count(content, newlineByte)
+	if content[len(content)-1] != '\n' {
+		n++
 	}
-	lines := make([]Line, len(parts))
-	for i, p := range parts {
-		lines[i] = Line{Number: i + 1, Text: p}
+	lines := make([]Line, 0, n)
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\n' {
+			lines = append(lines, Line{Number: len(lines) + 1, Text: s[start:i]})
+			start = i + 1
+		}
+	}
+	if start < len(s) {
+		lines = append(lines, Line{Number: len(lines) + 1, Text: s[start:]})
 	}
 	return lines
 }
@@ -61,6 +79,12 @@ type FilterOptions struct {
 	// escapes and allocates, which is exactly the cost these paths exist to avoid.
 	prefilter    []byte
 	prefilterStr string
+	// literalOnly records that Pattern is exactly a plain literal: regexp's
+	// LiteralPrefix reported complete, so every match is precisely prefilter and
+	// "line matches" reduces to "line contains prefilter". The engine is then
+	// never run. It is derived only from the compiled LiteralPrefix bool, never
+	// from the firstLiteral fallback, which carries no completeness guarantee.
+	literalOnly bool
 	// literalStr is Literal in string form, derived by withPrefilter so the
 	// already-decoded path never converts per line.
 	literalStr string
@@ -157,6 +181,19 @@ func (opt FilterOptions) withPrefilter() FilterOptions {
 		if total <= maxAutomatonNeedleBytes {
 			opt.literalSet = buildAutomaton(lits, false)
 		}
+		return opt
+	}
+	// A pattern that is exactly a plain literal ("error", "timeout", "npm ERR!")
+	// matches a line precisely when the line contains that literal: regexp
+	// documents LiteralPrefix's complete bool as "the literal comprises the
+	// entire regular expression". Trusting only that bool (not the firstLiteral
+	// fallback below, which merely finds a required prefix) lets the match path
+	// skip the engine entirely — the single-literal analog of the alternation
+	// rewrite above, and the common grep shape.
+	if prefix, complete := opt.Pattern.LiteralPrefix(); complete && prefix != "" {
+		opt.prefilter = []byte(prefix)
+		opt.prefilterStr = prefix
+		opt.literalOnly = true
 		return opt
 	}
 	if prefix := literalPrefix(opt.Pattern); len(prefix) > 0 {
@@ -291,6 +328,10 @@ func (opt FilterOptions) matchBytes(line []byte) bool {
 		if len(opt.prefilter) > 0 && !bytes.Contains(line, opt.prefilter) {
 			return false
 		}
+		if opt.literalOnly {
+			// The pattern is exactly this literal, so containing it is the match.
+			return true
+		}
 		return opt.Pattern.Match(line)
 	default:
 		return true
@@ -319,6 +360,9 @@ func (opt FilterOptions) matchText(text string) bool {
 	case opt.Pattern != nil:
 		if len(opt.prefilterStr) > 0 && !strings.Contains(text, opt.prefilterStr) {
 			return false
+		}
+		if opt.literalOnly {
+			return true
 		}
 		return opt.Pattern.MatchString(text)
 	default:
@@ -490,12 +534,20 @@ var asciiFold = func() (t [256]byte) {
 // without folding. The table is dense: with a small needle set it is a few tens
 // of kilobytes and stays in cache, which beats a sparse map lookup per byte.
 type automaton struct {
-	next  []uint16
-	match []bool
+	// Exactly one table is populated. next8 halves the footprint (and doubles
+	// the states per cache line) when the automaton has at most 256 states,
+	// which the gate always does; larger user automata use next16. Both are
+	// indexed by raw input byte, so a scan never folds at run time.
+	next8  []uint8
+	next16 []uint16
+	match  []bool
 	// ids[state] has bit i set when needle i ends at that state, directly or
 	// through a failure link. It lets a scan learn which needles a line
 	// contains, not only whether it contains any.
 	ids []uint32
+	// all is the union of every needle bit. Once a MatchIDs scan has collected
+	// all of them, no later byte can change the result, so it stops early.
+	all uint32
 }
 
 const gateWidth = 256
@@ -597,21 +649,73 @@ func buildAutomaton(needles [][]byte, fold bool) *automaton {
 		}
 	}
 
-	// Flatten into a dense, raw-byte-indexed table.
-	next := make([]uint16, len(rows)*gateWidth)
-	for state := range rows {
-		base := state * gateWidth
+	// Flatten into a dense table over the folded alphabet in O(states*256):
+	// each row is the trie's own transitions filled in from the failure row,
+	// which BFS order guarantees is already complete. This replaces walking the
+	// failure chain per (state, byte), whose cost grew with chain depth.
+	fnext := make([]uint16, len(rows)*gateWidth)
+	for c := 0; c < gateWidth; c++ {
+		// A missing root transition stays at the root (state 0), which is the
+		// map's zero value; no real transition targets state 0.
+		fnext[c] = rows[0][byte(c)]
+	}
+	for _, state := range queue {
+		base := int(state) * gateWidth
+		fbase := int(fail[state]) * gateWidth
 		for c := 0; c < gateWidth; c++ {
-			next[base+c] = gotoFn(uint16(state), foldByte(byte(c)))
+			if nxt, ok := rows[state][byte(c)]; ok {
+				fnext[base+c] = nxt
+			} else {
+				fnext[base+c] = fnext[fbase+c]
+			}
 		}
 	}
-	return &automaton{next: next, match: final, ids: ids}
+	// Widen folded transitions to raw-byte indexing: row[c] and row[fold(c)]
+	// resolve to the same state, so the scan never folds the input.
+	raw := fnext
+	if fold {
+		raw = make([]uint16, len(rows)*gateWidth)
+		for state := range rows {
+			base := state * gateWidth
+			for c := 0; c < gateWidth; c++ {
+				raw[base+c] = fnext[base+int(foldByte(byte(c)))]
+			}
+		}
+	}
+	var all uint32
+	for _, m := range ids {
+		all |= m
+	}
+	a := &automaton{match: final, ids: ids, all: all}
+	if len(rows) <= 1<<8 {
+		// State indices 0..255 fit a byte; halve the table's footprint.
+		a.next8 = make([]uint8, len(raw))
+		for i, v := range raw {
+			a.next8[i] = uint8(v)
+		}
+	} else {
+		a.next16 = raw
+	}
+	return a
 }
 
 // Match reports whether line contains any needle, comparing bytes as the
-// automaton was built (folded or exact).
+// automaton was built (folded or exact). The table width is chosen once, outside
+// the byte loop, so the hot path is a single indexed load per byte.
 func (a *automaton) Match(line []byte) bool {
-	next, match := a.next, a.match
+	match := a.match
+	if a.next8 != nil {
+		next := a.next8
+		state := 0
+		for _, c := range line {
+			state = int(next[state<<8|int(c)])
+			if match[state] {
+				return true
+			}
+		}
+		return false
+	}
+	next := a.next16
 	state := 0
 	for _, c := range line {
 		state = int(next[state<<8|int(c)])
@@ -625,7 +729,19 @@ func (a *automaton) Match(line []byte) bool {
 // MatchString is Match for an already-decoded line, with no allocation and no
 // conversion: it scans the string's bytes exactly as Match scans a byte slice.
 func (a *automaton) MatchString(s string) bool {
-	next, match := a.next, a.match
+	match := a.match
+	if a.next8 != nil {
+		next := a.next8
+		state := 0
+		for i := 0; i < len(s); i++ {
+			state = int(next[state<<8|int(s[i])])
+			if match[state] {
+				return true
+			}
+		}
+		return false
+	}
+	next := a.next16
 	state := 0
 	for i := 0; i < len(s); i++ {
 		state = int(next[state<<8|int(s[i])])
@@ -637,15 +753,33 @@ func (a *automaton) MatchString(s string) bool {
 }
 
 // MatchIDs returns the set of needles line contains, as a bit mask: bit i is
-// set when needle i ends anywhere in the line. The scan runs to the end of the
-// line, because a later needle may matter even once an earlier one matched.
+// set when needle i ends anywhere in the line. A later needle may matter even
+// once an earlier one matched, so the scan runs to the end of the line — unless
+// every needle the automaton knows has already been seen, after which no byte
+// can change the mask and the scan stops.
 func (a *automaton) MatchIDs(line []byte) uint32 {
-	next, ids := a.next, a.ids
-	state := 0
+	ids, all := a.ids, a.all
 	var hit uint32
+	if a.next8 != nil {
+		next := a.next8
+		state := 0
+		for _, c := range line {
+			state = int(next[state<<8|int(c)])
+			hit |= ids[state]
+			if hit == all {
+				break
+			}
+		}
+		return hit
+	}
+	next := a.next16
+	state := 0
 	for _, c := range line {
 		state = int(next[state<<8|int(c)])
 		hit |= ids[state]
+		if hit == all {
+			break
+		}
 	}
 	return hit
 }
@@ -1193,37 +1327,76 @@ func trimEqual(want string, text []byte) bool {
 	return true
 }
 
+// ErrorsStats is what an extraction scan reports alongside its findings, so a
+// caller can tell a genuinely clean log from one whose long lines were only
+// matched on a prefix.
+type ErrorsStats struct {
+	// TotalLines is the number of lines scanned (a prefix of the log when the
+	// scan stopped early at the cap or on cancellation).
+	TotalLines int
+	// TruncatedLines counts lines longer than the line limit, which were
+	// therefore evaluated on a prefix only: an error past the prefix is not
+	// found. A report that says "no errors" on a log full of such lines would be
+	// misleading without this count.
+	TruncatedLines int
+}
+
 // StreamErrors is the streaming form of error extraction: one pass, bounded
-// memory, the same findings as ExtractErrors.
+// memory, the same findings as ExtractErrors. It discards the scan stats; use
+// StreamErrorsWithStats when truncation must be surfaced (the report path does).
+func StreamErrors(ctx context.Context, r io.Reader, max, maxLine int) ([]Finding, error) {
+	out, _, err := StreamErrorsWithStats(ctx, r, max, maxLine)
+	return out, err
+}
+
+// StreamErrorsWithStats is StreamErrors and also reports how many lines were
+// scanned and how many were truncated, so a "no errors found" conclusion can be
+// qualified when long lines hid content from the matcher.
 //
 // The scan is byte-oriented and gated: a line that cannot contain any pattern
 // costs one pass of a short substring search instead of twenty regular
 // expression evaluations, a line that can only contain some of them runs only
 // those, and a line that matches is converted to a string only once, when a
 // finding is recorded.
-func StreamErrors(ctx context.Context, r io.Reader, max, maxLine int) ([]Finding, error) {
+func StreamErrorsWithStats(ctx context.Context, r io.Reader, max, maxLine int) ([]Finding, ErrorsStats, error) {
 	if max <= 0 {
 		max = 200
 	}
+	var stats ErrorsStats
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, stats, err
 	}
 	patternMaskOnce.Do(initPatternMasks)
-	masks := patternMasks
 	sc := newLineScanner(r, maxLine)
-	var out []Finding
-	line := 0
+	out, lines, truncated, err := scanErrorLines(ctx, sc, 1, max, nil)
+	stats.TotalLines = lines
+	stats.TruncatedLines = truncated
+	return out, stats, err
+}
+
+// scanErrorLines runs the gated extraction over sc's lines, numbering them from
+// base (the 1-based number of the scanner's first line), appending findings to
+// out. max caps the findings (max <= 0 means uncapped). It returns the findings,
+// the number of lines scanned, the number truncated, and any error. It is the
+// shared core of the serial and chunked extraction paths, so the two cannot
+// drift in what they match or how they collapse consecutive duplicates.
+func scanErrorLines(ctx context.Context, sc *lineScanner, base, max int, out []Finding) ([]Finding, int, int, error) {
+	masks := patternMasks
+	line, truncated := 0, 0
 	for {
-		text, _, err := sc.nextBytes()
+		text, trunc, err := sc.nextBytes()
 		if errors.Is(err, io.EOF) {
-			return out, nil
+			return out, line, truncated, nil
 		}
 		if err != nil {
-			return out, err
+			return out, line, truncated, err
 		}
 		line++
+		if trunc {
+			truncated++
+		}
 		if err := ctxDone(ctx, line); err != nil {
-			return out, err
+			return out, line, truncated, err
 		}
 		// One pass of the automaton yields the needles present, and each pattern
 		// only runs when one of the needles it requires is among them. Most CI
@@ -1246,13 +1419,151 @@ func StreamErrors(ctx context.Context, r io.Reader, max, maxLine int) ([]Finding
 			if n := len(out); n > 0 && trimEqual(out[n-1].Text, text) {
 				break
 			}
-			out = append(out, Finding{Kind: p.kind, Line: line, Text: strings.TrimSpace(string(text))})
+			out = append(out, Finding{Kind: p.kind, Line: base + line - 1, Text: strings.TrimSpace(string(text))})
 			break
 		}
-		if len(out) >= max {
-			return out, nil
+		if max > 0 && len(out) >= max {
+			return out, line, truncated, nil
 		}
 	}
+}
+
+// parallelErrorsMinBytes is the size below which extraction scans serially:
+// goroutines, the split and the ordered merge cost more than they save on a
+// small log. With a cached index the split is a few small reads, so the fan-out
+// pays for itself from a few megabytes up. It is a variable so tests can lower
+// it and exercise the parallel path on small logs.
+var parallelErrorsMinBytes int64 = 4 << 20
+
+// StreamErrorsParallel is StreamErrorsWithStats for a large log that can be read
+// at random offsets. It splits the log into line-aligned chunks (consulting the
+// cached index when present), scans each chunk on its own goroutine with the
+// same gated core the serial path uses, and merges the findings in chunk order.
+//
+// The result is identical to StreamErrors by construction: chunks tile the file
+// on line boundaries and carry global line numbers, the only cross-chunk
+// semantic — the consecutive-duplicate collapse — is re-applied at each seam,
+// and the cap is applied to the merged, ordered stream so it is deterministic.
+// Below parallelErrorsMinBytes, with parts <= 1, or when the split yields a
+// single chunk, it scans serially.
+//
+// Cancellation and read errors return the findings accumulated so far (a prefix
+// of the serial result) together with the error, matching the package contract.
+// r must be safe for concurrent ReadAt (an *os.File is).
+func StreamErrorsParallel(ctx context.Context, r io.ReaderAt, size int64, parts, max, maxLine int, index []LineIndexEntry) ([]Finding, ErrorsStats, error) {
+	if max <= 0 {
+		max = 200
+	}
+	var stats ErrorsStats
+	if err := ctx.Err(); err != nil {
+		return nil, stats, err
+	}
+	if parts <= 1 || size < parallelErrorsMinBytes {
+		return StreamErrorsWithStats(ctx, io.NewSectionReader(r, 0, size), max, maxLine)
+	}
+	patternMaskOnce.Do(initPatternMasks)
+	chunks, err := SplitChunksIndexed(ctx, r, size, parts, index)
+	if err != nil {
+		return nil, stats, err
+	}
+	if len(chunks) < 2 {
+		return StreamErrorsWithStats(ctx, io.NewSectionReader(r, 0, size), max, maxLine)
+	}
+
+	type chunkResult struct {
+		findings  []Finding
+		lines     int
+		truncated int
+		err       error
+	}
+	results := make([]chunkResult, len(chunks))
+	// published[i] holds len(findings)+1 once worker i finishes, 0 while running.
+	published := make([]atomic.Int64, len(chunks))
+	ctxs := make([]context.Context, len(chunks))
+	cancels := make([]context.CancelFunc, len(chunks))
+	for i := range chunks {
+		ctxs[i], cancels[i] = context.WithCancel(ctx)
+	}
+	// A completed raw prefix can lose at most one finding per seam to the
+	// duplicate collapse, so once it reaches max+parts the deduped merge is
+	// guaranteed to hit the cap before any later chunk: those chunks' findings
+	// are all beyond the cutoff and their scans can be stopped. The margin keeps
+	// the abort sound without tracking dedup across goroutines.
+	abortAt := int64(max + len(chunks))
+	var wg sync.WaitGroup
+	for i := range chunks {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			defer cancels[i]()
+			section := io.NewSectionReader(r, chunks[i].Offset, chunks[i].Length)
+			sc := newLineScanner(section, maxLine)
+			f, lines, trunc, err := scanErrorLines(ctxs[i], sc, chunks[i].FirstLine, 0, nil)
+			results[i] = chunkResult{findings: f, lines: lines, truncated: trunc, err: err}
+			published[i].Store(int64(len(f)) + 1)
+			// Stop later chunks whose entire preceding prefix is complete and
+			// already past the cap. The condition is monotonic, so racing
+			// workers cancelling the same chunk is harmless.
+			for j := i + 1; j < len(chunks); j++ {
+				var sum int64
+				complete := true
+				for k := 0; k < j; k++ {
+					v := published[k].Load()
+					if v == 0 {
+						complete = false
+						break
+					}
+					sum += v - 1
+				}
+				if complete && sum >= abortAt {
+					cancels[j]()
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	var out []Finding
+	var totalLines, totalTrunc int
+	var mergeErr error
+	for i := range chunks {
+		if len(out) >= max {
+			break
+		}
+		res := results[i]
+		out = appendFindingsDedup(out, res.findings)
+		totalLines += res.lines
+		totalTrunc += res.truncated
+		if res.err != nil {
+			// A worker stopped early (cancellation or a read error). Its findings
+			// are a prefix of the chunk's, and every earlier chunk completed, so
+			// out is a prefix of the serial result. A cap-abort never reaches
+			// here: the merge breaks at the cap before any aborted chunk.
+			mergeErr = res.err
+			break
+		}
+	}
+	if len(out) > max {
+		out = out[:max]
+	}
+	stats.TotalLines = totalLines
+	stats.TruncatedLines = totalTrunc
+	return out, stats, mergeErr
+}
+
+// appendFindingsDedup appends chunk's findings to out, collapsing a finding
+// whose trimmed text equals the previous one's. Within a chunk the collapse
+// already happened; this re-applies it at the seam, where chunk k's last finding
+// and chunk k+1's first may be the same line. Both texts are already trimmed, so
+// equality is exactly the serial trimEqual comparison.
+func appendFindingsDedup(out, chunk []Finding) []Finding {
+	for _, f := range chunk {
+		if n := len(out); n > 0 && out[n-1].Text == f.Text {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
 }
 
 // tailChunk is the unit of backward reading in TailLines.
@@ -1272,6 +1583,16 @@ const tailChunk = 64 << 10
 // scanning forward bounds it instead. The two paths therefore agree on the
 // returned text, not just on the length.
 func TailLines(r io.ReadSeeker, n, maxLine int) ([]Line, error) {
+	return TailLinesContext(context.Background(), r, n, maxLine)
+}
+
+// TailLinesContext is TailLines with cancellation, matching the rest of the
+// package: a tail over a slow ReadSeeker stops promptly when ctx is cancelled
+// rather than running to completion. TailLines is the uncancellable wrapper.
+func TailLinesContext(ctx context.Context, r io.ReadSeeker, n, maxLine int) ([]Line, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if n <= 0 {
 		return nil, nil
 	}
@@ -1293,6 +1614,9 @@ func TailLines(r io.ReadSeeker, n, maxLine int) ([]Line, error) {
 	)
 	buf := make([]byte, tailChunk)
 	for pos > 0 && len(collected) < n {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		readSize := int64(len(buf))
 		if readSize > pos {
 			readSize = pos
@@ -1320,7 +1644,7 @@ func TailLines(r io.ReadSeeker, n, maxLine int) ([]Line, error) {
 				if _, err := r.Seek(0, io.SeekStart); err != nil {
 					return nil, err
 				}
-				return tailByScan(r, n, maxLine)
+				return tailByScan(ctx, r, n, maxLine)
 			}
 			parts = parts[1:]
 		} else {
@@ -1339,7 +1663,7 @@ func TailLines(r io.ReadSeeker, n, maxLine int) ([]Line, error) {
 }
 
 // tailByScan is the fallback for logs whose lines exceed the line limit.
-func tailByScan(r io.Reader, n, maxLine int) ([]Line, error) {
+func tailByScan(ctx context.Context, r io.Reader, n, maxLine int) ([]Line, error) {
 	sc := newLineScanner(r, maxLine)
 	var ring lineRing
 	ring.reset(n)
@@ -1353,6 +1677,9 @@ func tailByScan(r io.Reader, n, maxLine int) ([]Line, error) {
 			return nil, err
 		}
 		line++
+		if err := ctxDone(ctx, line); err != nil {
+			return nil, err
+		}
 		// pushBuf copies the scanner's borrowed slice, which is what lets the
 		// scan avoid a string per line it is only going to discard.
 		ring.pushBuf(line, raw)

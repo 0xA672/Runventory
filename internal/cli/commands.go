@@ -20,19 +20,20 @@ import (
 // cmdShow inspects the selected run and prints a summary.
 func (a *App) cmdShow(ctx context.Context, opt Options, client *github.Client, store *cache.Store, resolved discovery.Resolved, jobs []github.Job) int {
 	var (
-		results  []retrieval.JobResult
-		res      *retrieval.Result
-		findings map[int64][]inspection.Finding
+		results   []retrieval.JobResult
+		res       *retrieval.Result
+		findings  map[int64][]inspection.Finding
+		truncated map[int64]int
 	)
 	if !opt.NoLogs {
 		var err error
-		res, findings, err = a.retrieveWithFindings(ctx, opt, client, store, resolved, jobs)
+		res, findings, truncated, err = a.retrieveWithFindings(ctx, opt, client, store, resolved, jobs)
 		if err != nil {
 			return a.fail(err)
 		}
 		results = res.Jobs
 	}
-	rep := a.buildReport(resolved, jobs, results, findings)
+	rep := a.buildReport(resolved, jobs, results, findings, truncated)
 	if !a.jobsCachedAt.IsZero() && opt.Format == "text" {
 		age := time.Since(a.jobsCachedAt)
 		if age < 0 {
@@ -66,7 +67,7 @@ func (a *App) cmdJobs(_ context.Context, opt Options, _ *github.Client, _ *cache
 		}
 		jobs = filtered
 	}
-	rep := a.buildReport(resolved, jobs, nil, nil)
+	rep := a.buildReport(resolved, jobs, nil, nil, nil)
 	if opt.Format == "json" {
 		data, err := json.MarshalIndent(rep.Jobs, "", "  ")
 		if err != nil {
@@ -129,7 +130,7 @@ func (a *App) cmdJob(ctx context.Context, opt Options, client *github.Client, st
 		return a.fail(err)
 	}
 	job := selected[0]
-	res, findings, err := a.retrieveWithFindings(ctx, opt, client, store, resolved, selected)
+	res, findings, truncated, err := a.retrieveWithFindings(ctx, opt, client, store, resolved, selected)
 	if err != nil {
 		return a.fail(err)
 	}
@@ -139,7 +140,7 @@ func (a *App) cmdJob(ctx context.Context, opt Options, client *github.Client, st
 		// error to scripts.
 		return a.fail(fmt.Errorf("retrieval returned no result for job %s", job.Name))
 	}
-	rep := a.buildReport(resolved, selected, res.Jobs, findings)
+	rep := a.buildReport(resolved, selected, res.Jobs, findings, truncated)
 	jobReport := rep.Jobs[0]
 
 	if opt.Format == "json" {
@@ -152,7 +153,7 @@ func (a *App) cmdJob(ctx context.Context, opt Options, client *github.Client, st
 	} else if opt.Format == "llm" {
 		rep.WriteLLM(a.Stdout)
 	} else {
-		a.printJobDetail(job, jobReport, res.Jobs[0].Path, opt)
+		a.printJobDetail(ctx, job, jobReport, res.Jobs[0].Path, opt)
 	}
 
 	if code := a.checkIncomplete(res); code != ExitOK {
@@ -161,7 +162,7 @@ func (a *App) cmdJob(ctx context.Context, opt Options, client *github.Client, st
 	return a.checkConclusion(resolved, opt)
 }
 
-func (a *App) printJobDetail(job github.Job, jr report.Job, logPath string, opt Options) {
+func (a *App) printJobDetail(ctx context.Context, job github.Job, jr report.Job, logPath string, opt Options) {
 	st := report.Style{Color: a.useColor(opt)}
 	printf := func(format string, args ...any) { fmt.Fprintf(a.Stdout, format, args...) }
 
@@ -192,13 +193,13 @@ func (a *App) printJobDetail(job github.Job, jr report.Job, logPath string, opt 
 	}
 
 	if jr.LogStatus == string(retrieval.Complete) || jr.LogStatus == string(retrieval.Partial) {
-		a.printLogTail(logPath, 20)
+		a.printLogTail(ctx, logPath, 20)
 	}
 }
 
 // printLogTail prints the last n lines of a job log with an explicit label. The
 // tail is read backward in bounded chunks, so a large log costs only its tail.
-func (a *App) printLogTail(logPath string, n int) {
+func (a *App) printLogTail(ctx context.Context, logPath string, n int) {
 	if logPath == "" {
 		return
 	}
@@ -207,7 +208,7 @@ func (a *App) printLogTail(logPath string, n int) {
 		return
 	}
 	defer f.Close()
-	lines, err := inspection.TailLines(f, n, inspection.DefaultMaxLineBytes)
+	lines, err := inspection.TailLinesContext(ctx, f, n, inspection.DefaultMaxLineBytes)
 	if err != nil || len(lines) == 0 {
 		return
 	}
@@ -226,16 +227,21 @@ type findingsScan struct {
 	opt Options
 	mu  sync.Mutex
 	out map[int64][]inspection.Finding
-	wg  sync.WaitGroup
-	sem chan struct{}
+	// truncated records, per job, how many lines were too long to match whole,
+	// so a report can qualify a "no errors" conclusion instead of implying a
+	// clean log when content was hidden past the line limit.
+	truncated map[int64]int
+	wg        sync.WaitGroup
+	sem       chan struct{}
 }
 
 func newFindingsScan(ctx context.Context, opt Options) *findingsScan {
 	return &findingsScan{
-		ctx: ctx,
-		opt: opt,
-		out: make(map[int64][]inspection.Finding),
-		sem: make(chan struct{}, findingsParallelism(opt)),
+		ctx:       ctx,
+		opt:       opt,
+		out:       make(map[int64][]inspection.Finding),
+		truncated: make(map[int64]int),
+		sem:       make(chan struct{}, findingsParallelism(opt)),
 	}
 }
 
@@ -257,23 +263,38 @@ func (f *findingsScan) add(res retrieval.JobResult) {
 		if err != nil {
 			return
 		}
-		// A cancelled scan returns partial findings with ctx.Err(); dropping
-		// them is right, because the command is being abandoned.
-		fs, err := inspection.StreamErrors(f.ctx, file, 50, inspection.DefaultMaxLineBytes)
-		file.Close()
-		if err != nil || len(fs) == 0 {
+		defer file.Close()
+		var size int64
+		if info, statErr := file.Stat(); statErr == nil {
+			size = info.Size()
+		}
+		// A large log is scanned in parallel sections using the cached line index;
+		// below the fan-out threshold this is the serial scan. Either way the
+		// findings and the truncation count are the same.
+		fs, stats, err := inspection.StreamErrorsParallel(f.ctx, file, size, logWorkers(f.opt.Concurrency), 50, inspection.DefaultMaxLineBytes, res.LineIndex)
+		if err != nil {
+			// A cancelled or failed scan returns partial results; dropping them is
+			// right because the command is being abandoned or the read failed.
 			return
 		}
 		f.mu.Lock()
-		f.out[res.Job.ID] = fs
+		if len(fs) > 0 {
+			f.out[res.Job.ID] = fs
+		}
+		// Truncation matters even with no findings: a "clean" log full of over-long
+		// lines is exactly the misleading conclusion the count exists to qualify.
+		if stats.TruncatedLines > 0 {
+			f.truncated[res.Job.ID] = stats.TruncatedLines
+		}
 		f.mu.Unlock()
 	}()
 }
 
-// wait blocks until every scheduled scan finished and returns the findings.
-func (f *findingsScan) wait() map[int64][]inspection.Finding {
+// wait blocks until every scheduled scan finished and returns the findings and
+// the per-job truncation counts.
+func (f *findingsScan) wait() (map[int64][]inspection.Finding, map[int64]int) {
 	f.wg.Wait()
-	return f.out
+	return f.out, f.truncated
 }
 
 // findingsParallelism returns a usable worker count for the findings scan.

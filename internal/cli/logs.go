@@ -788,11 +788,11 @@ func (a *App) cmdExport(ctx context.Context, opt Options, client *github.Client,
 		a.errorf("rnv: no jobs selected for export")
 		return ExitUnavailable
 	}
-	res, findings, err := a.retrieveWithFindings(ctx, opt, client, store, resolved, selected)
+	res, findings, truncated, err := a.retrieveWithFindings(ctx, opt, client, store, resolved, selected)
 	if err != nil {
 		return a.fail(err)
 	}
-	rep := a.buildReport(resolved, selected, res.Jobs, findings)
+	rep := a.buildReport(resolved, selected, res.Jobs, findings, truncated)
 
 	target := opt.Out
 	if target == "" {

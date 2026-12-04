@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -14,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/0xA672/rnv/internal/parallel"
 )
 
 func testClient(t *testing.T, base string) *Client {
@@ -536,6 +539,57 @@ func TestDownloadClientIsSeparateFromJSONClient(t *testing.T) {
 	}
 	if dc == c.HTTP {
 		t.Fatal("download client must not reuse the JSON client")
+	}
+}
+
+// P5: a Client without an explicit DownloadHTTP builds the download client once,
+// lazily, so every download shares one transport (and its connection pool)
+// rather than constructing a fresh one per call.
+func TestDownloadClientReusedAcrossCalls(t *testing.T) {
+	c := &Client{BaseURL: DefaultBaseURL} // DownloadHTTP nil: the lazy path
+	a := c.downloadClient()
+	b := c.downloadClient()
+	if a != b {
+		t.Fatal("downloadClient built a fresh client per call; the transport is not shared")
+	}
+	tr, ok := a.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("download client transport = %T, want *http.Transport", a.Transport)
+	}
+	if tr.MaxIdleConnsPerHost < parallel.Max {
+		t.Fatalf("MaxIdleConnsPerHost = %d, want >= %d to pool the retrieval concurrency", tr.MaxIdleConnsPerHost, parallel.Max)
+	}
+	if a.Timeout != 0 {
+		t.Fatalf("download client timeout = %v, want none", a.Timeout)
+	}
+}
+
+// P5: sequential downloads to the same host reuse a single connection, which is
+// the latency win the shared transport exists for on a many-job run.
+func TestDownloadJobLogReusesConnection(t *testing.T) {
+	var conns atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "log body\n")
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+	c := testClient(t, srv.URL)
+	for i := 0; i < 3; i++ {
+		rc, err := c.DownloadJobLog(context.Background(), Repo{Owner: "o", Name: "r"}, int64(100+i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Drain fully before closing so the connection returns to the idle pool.
+		io.Copy(io.Discard, rc)
+		rc.Close()
+	}
+	if got := conns.Load(); got > 1 {
+		t.Fatalf("sequential downloads opened %d connections, want 1 (reuse)", got)
 	}
 }
 

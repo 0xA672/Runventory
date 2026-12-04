@@ -41,6 +41,49 @@ const (
 // Retrieved reports whether the job produced usable log content.
 func (s State) Retrieved() bool { return s == Complete || s == Partial }
 
+// missingTTL bounds how long a recorded miss is trusted without re-checking. A
+// completed job's log is immutable, so a miss cannot become a hit except within
+// this window (a job that finishes and whose log appears late); --refresh
+// bypasses it entirely. Ten minutes trades a little staleness for not re-issuing
+// a redirect+404 per expired log on every report regeneration.
+const missingTTL = 10 * time.Minute
+
+// normalizeState maps a record's state string to a known State. The record is
+// written only by this code, but a torn or version-skewed file could carry an
+// unknown value; on a 304 that degrades to Partial — the bytes are unchanged but
+// their completeness is unknown, which is exactly Partial's meaning. It never
+// promotes to Complete.
+func normalizeState(s string) State {
+	switch State(s) {
+	case Complete, Partial, Missing, Failed:
+		return State(s)
+	default:
+		return Partial
+	}
+}
+
+// lineIndexConsistent reports whether the record's sparse line index agrees with
+// the independently recorded line total and byte size. Both are computed from
+// the same stream during the write, so a torn cache file that flips one field is
+// detectable: an entry naming a line past the total, an offset past the body, or
+// more entries than there are lines cannot be right. This is the load-time
+// complement to the split's own offset and first-entry checks.
+func lineIndexConsistent(rec cache.LogRecord) bool {
+	if len(rec.LineIndex) == 0 {
+		return true
+	}
+	if rec.Lines <= 0 || rec.Bytes <= 0 {
+		return false
+	}
+	// Each entry names a distinct line >= 2, so there can be at most Lines-1 of
+	// them, and the last entry's line cannot exceed the total.
+	if int64(len(rec.LineIndex)) > int64(rec.Lines)-1 {
+		return false
+	}
+	last := rec.LineIndex[len(rec.LineIndex)-1]
+	return last.Line <= int64(rec.Lines) && last.Offset < rec.Bytes
+}
+
 // Options tune retrieval.
 type Options struct {
 	Concurrency int
@@ -123,6 +166,15 @@ func attemptOf(run github.Run) int {
 // Fetch retrieves the logs for jobs, using the cache unless Refresh is set.
 // Only cancellation is returned as an error: per-job failures are recorded in
 // the corresponding JobResult so one bad job cannot discard the others.
+//
+// On cancellation the result is partial, not discarded: it holds every job that
+// completed before the cancel (the same JobResult values the OnResult callbacks
+// already saw), and a non-nil error means exactly that — mirroring the
+// inspection package's "accumulated so far + ctx.Err()" contract, so a caller
+// can keep the "these jobs are already cached" information instead of
+// re-deriving it. Jobs that were never started have a zero State. Fetch always
+// waits for in-flight downloads and their callbacks before returning, including
+// on cancellation.
 func Fetch(ctx context.Context, c *github.Client, store *cache.Store, repo github.Repo, run github.Run, jobs []github.Job, opt Options) (*Result, error) {
 	attempt := attemptOf(run)
 	res := &Result{Jobs: make([]JobResult, len(jobs)), Total: len(jobs)}
@@ -137,7 +189,8 @@ func Fetch(ctx context.Context, c *github.Client, store *cache.Store, repo githu
 		case sem <- struct{}{}:
 		case <-ctx.Done():
 			wg.Wait()
-			return nil, ctx.Err()
+			res.summarize()
+			return res, ctx.Err()
 		}
 		wg.Add(1)
 		go func(i int) {
@@ -153,10 +206,10 @@ func Fetch(ctx context.Context, c *github.Client, store *cache.Store, repo githu
 		}(i)
 	}
 	wg.Wait()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	res.summarize()
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
 	return res, nil
 }
 
@@ -188,12 +241,35 @@ func fetchOne(ctx context.Context, c *github.Client, store *cache.Store, repo gi
 		jr.RetrievedAt = rec.RetrievedAt
 		jr.Path = logPath
 		jr.LineIndex = rec.LineIndex
+		// The index is trusted only after it agrees with the record's independent
+		// line total and byte size. A torn or version-skewed record that flips one
+		// field is caught here, and the chunked scan falls back to a counting
+		// split rather than reporting wrong line numbers.
+		if !lineIndexConsistent(rec) {
+			jr.LineIndex = nil
+			if opt.Logf != nil {
+				opt.Logf("line index for %s is inconsistent with its record; using a counting split", textsafe.OneLine(job.Name))
+			}
+		}
 		return jr
 	}
 	// Only a complete retrieval is a cache hit. Anything else (partial, missing,
 	// failed, or a future/unknown state) is fetched again.
 	if !opt.Refresh && bodyCached && State(rec.State) == Complete {
 		return fromRecord(Complete)
+	}
+	// A recent miss is negatively cached: a report regenerated in a loop must not
+	// re-issue the redirect+404 for every expired log. Only a typed 404 is cached
+	// (other failures are Failed and re-attempted), only within the TTL, and
+	// --refresh bypasses it. RetrievedAt is carried so the staleness is visible.
+	if !opt.Refresh && recErr == nil && haveRec && State(rec.State) == Missing &&
+		!rec.RetrievedAt.IsZero() && time.Since(rec.RetrievedAt) < missingTTL {
+		jr.State = Missing
+		jr.Reason = rec.Reason
+		jr.FromCache = true
+		jr.RetrievedAt = rec.RetrievedAt
+		jr.Empty = true
+		return jr
 	}
 
 	if opt.Logf != nil {
@@ -205,13 +281,43 @@ func fetchOne(ctx context.Context, c *github.Client, store *cache.Store, repo gi
 	}
 	body, bodyETag, notModified, err := c.DownloadJobLogConditional(ctx, repo, job.ID, validator)
 	if notModified {
-		return fromRecord(State(rec.State))
+		// A 304 means the bytes are unchanged; the record's state still describes
+		// them. An unknown/future state string is normalized to Partial (content
+		// may be incomplete) rather than copied verbatim into a result that claims
+		// a Path. The state is never promoted to Complete on a 304.
+		state := normalizeState(rec.State)
+		jr := fromRecord(state)
+		if state == Partial {
+			if State(rec.State) != Partial {
+				jr.Reason = "cached log state is unknown; treating unchanged content as partial"
+			} else if job.Complete() {
+				// The record's reason asserted the job was still running; the fresh
+				// job may now be complete. Do not assert a job status the record
+				// cannot know — the content really is the partial one (304).
+				jr.Reason = "log unchanged since last retrieval, when the job had not completed"
+			}
+		}
+		return jr
 	}
 	if err != nil {
 		var ge *github.Error
 		if errors.As(err, &ge) && ge.Kind == github.KindNotFound {
 			jr.State = Missing
 			jr.Reason = "no log available (expired retention, or the job produced none)"
+			jr.RetrievedAt = time.Now().UTC()
+			// Record the miss so the next invocation within the TTL is a cache hit
+			// instead of another round trip. A completed job's log is immutable, so
+			// this cannot mask a newly-appearing log except within the TTL window.
+			miss := cache.LogRecord{
+				JobID:       job.ID,
+				JobName:     job.Name,
+				State:       string(Missing),
+				Reason:      jr.Reason,
+				RetrievedAt: jr.RetrievedAt,
+			}
+			if saveErr := store.SaveLogRecord(repo, run.ID, attempt, miss); saveErr != nil && opt.Logf != nil {
+				opt.Logf("could not record missing log for %s: %v", textsafe.OneLine(job.Name), saveErr)
+			}
 			return jr
 		}
 		jr.State = Failed
@@ -299,6 +405,14 @@ func fetchOne(ctx context.Context, c *github.Client, store *cache.Store, repo gi
 		jr.Path = ""
 		return jr
 	}
+	// The staged file was fsynced before the rename, and SaveLogRecord fsyncs the
+	// record and its directory entry. Fsync the log directory too so the rename
+	// itself survives a crash: otherwise a crash could lose the body's directory
+	// entry while the record persists, leaving a record-without-body that the next
+	// run treats as a miss and refetches. Best effort — some platforms (Windows)
+	// cannot fsync a directory, and the record-first ordering already makes the
+	// dangerous direction (body without record) impossible.
+	_ = fsutil.SyncDir(logDir)
 	return jr
 }
 
@@ -399,8 +513,10 @@ func withStagedLog(logDir string, maxBytes int64, produce func(io.Writer) error)
 	if err := bw.Flush(); err != nil {
 		return "", stats, fmt.Errorf("cannot write log: %w", err)
 	}
-	// Syncing is what makes the rename promise durable: a rename onto a
-	// half-written file would leave a truncated log that looks complete.
+	// Sync the file's contents before the rename so a rename onto a half-written
+	// file cannot leave a truncated log that looks complete. This makes the body
+	// durable; the caller fsyncs the directory after the rename to make the rename
+	// itself durable (a file sync alone does not persist the directory entry).
 	if err := out.Sync(); err != nil {
 		return "", stats, fmt.Errorf("cannot flush log to disk: %w", err)
 	}
@@ -471,6 +587,12 @@ type countWriter struct {
 // count does not allocate a slice for a single byte.
 var newlineSeq = []byte{'\n'}
 
+// Write counts only the bytes actually written, p[:n], so a short write keeps
+// the byte count, line count and index consistent with what reached the file.
+// It relies on the io.Writer contract: a writer returning n < len(p) must return
+// a non-nil error. A writer that violates that (short write, nil error) would
+// under-count silently; that is a broken writer, not a case worth defensive code
+// here, and the callers (bufio.Writer, the archive extractor) honor the contract.
 func (c *countWriter) Write(p []byte) (int, error) {
 	if c.max > 0 && c.bytes+int64(len(p)) > c.max {
 		return 0, errTooLarge

@@ -26,6 +26,15 @@ type LineIndexEntry struct {
 
 var newlineByte = []byte{'\n'}
 
+// Scan buffers are fixed-size and never escape the split that uses them, so a
+// pool keeps repeated chunked scans of many logs from allocating megabytes of
+// short-lived buffers per split. Two sizes cover the piece scan (256 KiB) and
+// the boundary probes (64 KiB).
+var (
+	scanBufPool  = sync.Pool{New: func() any { b := make([]byte, 256<<10); return &b }}
+	probeBufPool = sync.Pool{New: func() any { b := make([]byte, 64<<10); return &b }}
+)
+
 // LineIndexBuilder accumulates a sparse line index while a log is written. It
 // is fed the chunks a writer receives, in order, and records, for every
 // LineIndexStep bytes, the first line boundary at or after that mark together
@@ -51,11 +60,20 @@ func NewLineIndexBuilder(step int64) *LineIndexBuilder {
 
 // Add consumes the next chunk of the stream, which must be in order and
 // without gaps, and returns the number of newlines it contains.
+//
+// Newlines are counted once per chunk, not once per mark: a cursor remembers
+// how far into p has already been counted, and each resolved mark extends it
+// over the disjoint span since the previous boundary. A reader that hands over
+// large slices therefore costs one pass over the chunk regardless of how many
+// marks fall inside it.
 func (b *LineIndexBuilder) Add(p []byte) int64 {
 	if len(p) == 0 {
 		return 0
 	}
-	newlines := int64(bytes.Count(p, newlineByte))
+	var (
+		cursor  int   // bytes of p already counted, p[:cursor]
+		counted int64 // newlines in p[:cursor]
+	)
 	if b.step > 0 {
 		for b.next < b.pos+int64(len(p)) {
 			local := b.next - b.pos
@@ -69,22 +87,29 @@ func (b *LineIndexBuilder) Add(p []byte) int64 {
 				// The line that crosses the mark has not ended yet.
 				break
 			}
-			// The newline at local+j is the (b.lines+before+1)-th so far, and
-			// the line after it is one more than that.
-			before := int64(bytes.Count(p[:local+int64(j)], newlineByte))
-			offset := b.pos + local + int64(j) + 1
+			// end is one past the boundary newline. Marks resolve in order, so
+			// end never moves backwards and the delta count is over fresh bytes.
+			end := int(local) + j + 1
+			counted += int64(bytes.Count(p[cursor:end], newlineByte))
+			cursor = end
+			offset := b.pos + int64(end)
+			// counted includes the boundary newline, so the line after it is
+			// b.lines + counted + 1.
+			//
 			// A line longer than the step resolves several marks to the same
 			// boundary; keep one entry for it, so entries stay strictly
 			// increasing.
 			if n := len(b.entries); n == 0 || offset > b.entries[n-1].Offset {
 				b.entries = append(b.entries, LineIndexEntry{
 					Offset: offset,
-					Line:   b.lines + before + 2,
+					Line:   b.lines + counted + 1,
 				})
 			}
 			b.next += b.step
 		}
 	}
+	// The tail past the last resolved boundary completes the single pass.
+	newlines := counted + int64(bytes.Count(p[cursor:], newlineByte))
 	b.lines += newlines
 	b.pos += int64(len(p))
 	return newlines
@@ -311,7 +336,9 @@ func lineStartAtOrAfter(ctx context.Context, r io.ReaderAt, size, at int64) (int
 	if at > size {
 		return 0, false, nil
 	}
-	buf := make([]byte, 64<<10)
+	bp := probeBufPool.Get().(*[]byte)
+	defer probeBufPool.Put(bp)
+	buf := *bp
 	pos := at - 1
 	stop := pos + splitProbeLimit
 	if stop > size {
@@ -375,7 +402,9 @@ type pieceResult struct {
 // newline is counted once.
 func scanPiece(ctx context.Context, r io.ReaderAt, size, start, end int64, targets []int64) pieceResult {
 	res := pieceResult{hits: make([]boundaryHit, len(targets))}
-	buf := make([]byte, 256<<10)
+	bp := scanBufPool.Get().(*[]byte)
+	defer scanBufPool.Put(bp)
+	buf := *bp
 	var (
 		pos   = start
 		count int64 // newlines in [start, pos)
@@ -396,6 +425,12 @@ func scanPiece(ctx context.Context, r io.ReaderAt, size, start, end int64, targe
 		n, err := r.ReadAt(buf, pos)
 		if n > 0 {
 			block := buf[:n]
+			// Targets resolve in order within a block, so their boundaries do
+			// not move backwards: a cursor counts each newline of the block at
+			// most once for the targets, instead of recounting from the block
+			// start for every target that shares it.
+			cursor := 0
+			var counted int64
 			for ti < len(targets) && targets[ti]-1 < pos+int64(n) {
 				skip := targets[ti] - 1 - pos
 				if skip < 0 {
@@ -407,11 +442,13 @@ func scanPiece(ctx context.Context, r io.ReaderAt, size, start, end int64, targe
 					break
 				}
 				q := skip + int64(j)
+				counted += int64(bytes.Count(block[cursor:q+1], newlineByte))
+				cursor = int(q + 1)
 				res.hits[ti] = boundaryHit{
 					offset: pos + q + 1,
 					// The newline that ends the crossing line is counted too:
 					// the line after it is one more.
-					lines: count + int64(bytes.Count(block[:q+1], newlineByte)),
+					lines: count + counted,
 					found: true,
 				}
 				ti++
@@ -453,10 +490,24 @@ func scanPiece(ctx context.Context, r io.ReaderAt, size, start, end int64, targe
 // the log rather than two.
 //
 // The index is trusted only after it is checked: its entries must be strictly
-// increasing and inside the file, and every entry actually used must sit just
-// past a newline in the file itself. Anything else falls back to
-// SplitChunksParallel, which returns what SplitChunks returns. A log without an
-// index takes the same fallback.
+// increasing and inside the file; the first stored entry's line number is
+// verified against an independent newline count from the start of the file
+// (which catches a uniform shift of every Line value for one bounded read);
+// every entry used as an anchor must sit just past a newline in the file
+// itself; and any later entry a boundary scan crosses is verified against the
+// running count. Anything else falls back to SplitChunksParallel, which
+// returns what SplitChunks returns. A log without an index takes the same
+// fallback. The honest guarantee is: offsets are verified where used, and line
+// numbers are verified structurally, at the first entry, and opportunistically
+// where scans cross entries — a corrupted entry that is never consulted cannot
+// affect the result.
+//
+// Unlike SplitChunks, a target whose boundary duplicates the previous chunk's
+// offset still consumes its target: a line spanning several targets can
+// therefore yield fewer chunks here than the sequential split would produce.
+// The chunks still tile the file with correct line numbers; only the degree of
+// parallelism differs on such degenerate logs, and the probe limit below hands
+// those to the parallel split anyway.
 func SplitChunksIndexed(ctx context.Context, r io.ReaderAt, size int64, parts int, index []LineIndexEntry) ([]Chunk, error) {
 	if parts < 1 {
 		parts = 1
@@ -470,12 +521,28 @@ func SplitChunksIndexed(ctx context.Context, r io.ReaderAt, size int64, parts in
 	if len(index) == 0 || !indexWellFormed(index, size) {
 		return SplitChunksParallel(ctx, r, size, parts)
 	}
+	bp := probeBufPool.Get().(*[]byte)
+	defer probeBufPool.Put(bp)
+	buf := *bp
+	// Anchor the chain of trust: count newlines from offset 0 to the first
+	// stored entry and require its Line to agree. The implicit {0, 1} entry is
+	// the only line number known without reading, so every other number is
+	// ultimately relative to this check. The read is bounded by the probe
+	// limit; an index whose first entry is farther than that describes a log
+	// the parallel split handles better anyway.
+	if index[0].Offset > splitProbeLimit {
+		return SplitChunksParallel(ctx, r, size, parts)
+	}
+	if ok, err := firstIndexEntryHolds(ctx, r, index[0], buf); err != nil {
+		return nil, err
+	} else if !ok {
+		return SplitChunksParallel(ctx, r, size, parts)
+	}
 	step := size / int64(parts)
 	if step <= 0 {
 		step = 1
 	}
 	chunks := []Chunk{{FirstLine: 1}}
-	buf := make([]byte, 64<<10)
 	for target := step; int64(len(chunks)) < int64(parts) && target < size; target += step {
 		offset, line, status, err := boundaryNear(ctx, r, size, index, target, buf)
 		if err != nil {
@@ -492,6 +559,37 @@ func SplitChunksIndexed(ctx context.Context, r io.ReaderAt, size int64, parts in
 		}
 	}
 	return finishChunks(chunks, size), nil
+}
+
+// firstIndexEntryHolds reports whether the first stored index entry's line
+// number matches an independent count of the newlines before its offset. It
+// reads at most e.Offset bytes, which the caller has bounded by splitProbeLimit.
+func firstIndexEntryHolds(ctx context.Context, r io.ReaderAt, e LineIndexEntry, buf []byte) (bool, error) {
+	var pos, newlines int64
+	for pos < e.Offset {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		want := int64(len(buf))
+		if e.Offset-pos < want {
+			want = e.Offset - pos
+		}
+		n, err := r.ReadAt(buf[:want], pos)
+		if n > 0 {
+			newlines += int64(bytes.Count(buf[:n], newlineByte))
+			pos += int64(n)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return false, err
+		}
+		if n == 0 {
+			return false, io.ErrNoProgress
+		}
+	}
+	return newlines+1 == e.Line, nil
 }
 
 // indexWellFormed reports whether the entries are strictly increasing in both
@@ -519,7 +617,15 @@ const (
 // boundaryNear returns the first line boundary at or after target, with the
 // 1-based number of the line that starts there. It reads from the closest
 // index entry at or before target, so the bytes touched are bounded by the
-// index step plus the length of the line crossing the target.
+// index step plus the length of the line crossing the target — and the scan
+// gives up past splitProbeLimit bytes beyond the target, reporting
+// indexUnusable so the caller falls back, exactly as the parallel split does
+// for a line it cannot bound.
+//
+// A clean end of input is indexNoBoundary: the last line has no delimiter, so
+// no boundary exists at or after target. Any other read error is returned as
+// an error, never silently reported as "no boundary" — a transient disk failure
+// must not degrade the split to fewer chunks without telling the caller.
 func boundaryNear(ctx context.Context, r io.ReaderAt, size int64, index []LineIndexEntry, target int64, buf []byte) (offset, line int64, status indexStatus, err error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, indexOK, err
@@ -533,8 +639,9 @@ func boundaryNear(ctx context.Context, r io.ReaderAt, size int64, index []LineIn
 	}
 	// The last entry before target; the implicit {0, 1} precedes them all.
 	from := LineIndexEntry{Offset: 0, Line: 1}
-	if i := sort.Search(len(index), func(i int) bool { return index[i].Offset >= target }); i > 0 {
-		from = index[i-1]
+	next := sort.Search(len(index), func(i int) bool { return index[i].Offset >= target })
+	if next > 0 {
+		from = index[next-1]
 	}
 	if from.Offset > 0 {
 		var prev [1]byte
@@ -545,6 +652,9 @@ func boundaryNear(ctx context.Context, r io.ReaderAt, size int64, index []LineIn
 	}
 	pos, lines := from.Offset, from.Line
 	for pos < size {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, indexOK, err
+		}
 		n, readErr := r.ReadAt(buf, pos)
 		if n > 0 {
 			block := buf[:n]
@@ -560,13 +670,41 @@ func boundaryNear(ctx context.Context, r io.ReaderAt, size int64, index []LineIn
 				// is one more than the line at from.Offset plus the newlines in
 				// between.
 				lines += int64(bytes.Count(block[:skip+int64(j)+1], newlineByte))
-				return pos + skip + int64(j) + 1, lines, indexOK, nil
+				boundary := pos + skip + int64(j) + 1
+				// When the boundary is itself a stored entry, its line number
+				// is independently known: verify it rather than trust it.
+				if next < len(index) && index[next].Offset == boundary && index[next].Line != lines {
+					return 0, 0, indexUnusable, nil
+				}
+				return boundary, lines, indexOK, nil
+			}
+			// Tripwire: any stored entry this block passes must agree with the
+			// running count. With the default step a scan rarely crosses one,
+			// so this is a cheap check, not a full verification — the first
+			// entry's count and the record's line total are the main defenses.
+			for next < len(index) && index[next].Offset <= pos+int64(n) {
+				e := index[next]
+				if e.Offset >= pos && lines+int64(bytes.Count(block[:e.Offset-pos], newlineByte)) != e.Line {
+					return 0, 0, indexUnusable, nil
+				}
+				next++
 			}
 			lines += int64(bytes.Count(block, newlineByte))
 			pos += int64(n)
+			if pos-goal > splitProbeLimit {
+				// The line crossing the target is longer than the probe budget;
+				// hand the log to the split that bounds its reads.
+				return 0, 0, indexUnusable, nil
+			}
 		}
 		if readErr != nil {
-			break
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return 0, 0, indexOK, readErr
+		}
+		if n == 0 {
+			return 0, 0, indexOK, io.ErrNoProgress
 		}
 	}
 	// The last line has no delimiter, so there is no boundary after target.

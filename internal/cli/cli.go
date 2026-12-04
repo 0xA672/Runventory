@@ -292,7 +292,7 @@ func (a *App) retrieve(ctx context.Context, opt Options, c *github.Client, store
 // retrieveWithFindings retrieves logs and scans each one for findings as soon as
 // it is committed, so the scan overlaps the remaining downloads instead of
 // costing a second full pass over the logs afterwards.
-func (a *App) retrieveWithFindings(ctx context.Context, opt Options, c *github.Client, store *cache.Store, resolved discovery.Resolved, jobs []github.Job) (*retrieval.Result, map[int64][]inspection.Finding, error) {
+func (a *App) retrieveWithFindings(ctx context.Context, opt Options, c *github.Client, store *cache.Store, resolved discovery.Resolved, jobs []github.Job) (*retrieval.Result, map[int64][]inspection.Finding, map[int64]int, error) {
 	scan := newFindingsScan(ctx, opt)
 	res, err := retrieval.Fetch(ctx, c, store, resolved.Repo, resolved.Selection.Run, jobs, retrieval.Options{
 		Concurrency: opt.Concurrency,
@@ -302,20 +302,21 @@ func (a *App) retrieveWithFindings(ctx context.Context, opt Options, c *github.C
 		OnResult:    scan.add,
 	})
 	// Wait even on failure, or the scheduler goroutines outlive the call.
-	findings := scan.wait()
+	findings, truncated := scan.wait()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return res, findings, nil
+	return res, findings, truncated, nil
 }
 
 // buildReport assembles a report from retrieval results.
-func (a *App) buildReport(resolved discovery.Resolved, jobs []github.Job, results []retrieval.JobResult, findings map[int64][]inspection.Finding) *report.Report {
+func (a *App) buildReport(resolved discovery.Resolved, jobs []github.Job, results []retrieval.JobResult, findings map[int64][]inspection.Finding, truncated map[int64]int) *report.Report {
 	in := report.Input{
-		Resolved: resolved,
-		Jobs:     jobs,
-		Results:  results,
-		Findings: findings,
+		Resolved:       resolved,
+		Jobs:           jobs,
+		Results:        results,
+		Findings:       findings,
+		TruncatedLines: truncated,
 	}
 	if a.Now != nil {
 		in.Now = a.Now()

@@ -3,6 +3,7 @@ package inspection
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -259,6 +260,93 @@ func (b *budgetReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		return 0, fmt.Errorf("read budget exceeded: %d bytes", b.reads)
 	}
 	return b.r.ReadAt(p, off)
+}
+
+// A1: a real read error during the indexed split must be surfaced, never
+// silently reported as "no boundary" (which would return fewer chunks with no
+// error). This mirrors failPast from the parallel-split tests against a valid
+// index, so the indexed path — not a fallback — is what hits the failure.
+func TestSplitChunksIndexedReportsReadErrors(t *testing.T) {
+	ctx := context.Background()
+	rng := rand.New(rand.NewSource(6))
+	data := synthIndexLog(rng, 4<<20, 200)
+	size := int64(len(data))
+	index := buildIndex(data, LineIndexStep, nil)
+	if len(index) < 3 {
+		t.Fatalf("test log too small for an index: %d entries", len(index))
+	}
+	boom := errors.New("disk went away")
+	// The indexed split reads little, so inject where it actually reads: inside
+	// the first-entry verification range, and across a chunk target's boundary
+	// scan. (Unlike the parallel split it never reads the whole file, so a
+	// failure on a byte it does not touch is legitimately never observed.)
+	for _, off := range []int64{1000, size / 2} {
+		reader := &failPast{r: bytes.NewReader(data), off: off, err: boom}
+		if _, err := SplitChunksIndexed(ctx, reader, size, 4, index); !errors.Is(err, boom) {
+			t.Fatalf("read failure at %d: err = %v, want %v", off, err, boom)
+		}
+	}
+	// A reader that makes no progress is an error, not a hang or a silent
+	// "no boundary".
+	if _, err := SplitChunksIndexed(ctx, stuckReaderAt{}, size, 4, index); err == nil {
+		t.Fatal("a reader that never returns data produced chunks")
+	}
+	// A clean end of input (a final unterminated line) is not an error: the
+	// split simply stops placing boundaries there.
+	unterminated := bytes.TrimRight(data, "\n")
+	uindex := buildIndex(unterminated, LineIndexStep, nil)
+	if _, err := SplitChunksIndexed(ctx, bytes.NewReader(unterminated), int64(len(unterminated)), 4, uindex); err != nil {
+		t.Fatalf("unterminated final line: err = %v, want nil", err)
+	}
+}
+
+// A2: a well-formed index whose Line values are shifted by a constant describes
+// the right offsets but the wrong line numbers. It must fall back to the
+// sequential-equivalent split rather than silently emit wrong FirstLine values.
+// The first-entry count catches a uniform shift even on a short-line log where
+// no boundary scan crosses a later entry.
+func TestSplitChunksIndexedRejectsShiftedLineNumbers(t *testing.T) {
+	ctx := context.Background()
+	rng := rand.New(rand.NewSource(9))
+	data := synthIndexLog(rng, 2<<20, 200)
+	size := int64(len(data))
+	good := buildIndex(data, LineIndexStep, nil)
+	if len(good) < 3 {
+		t.Fatalf("test log too small for an index: %d entries", len(good))
+	}
+	want, err := SplitChunks(ctx, bytes.NewReader(data), size, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSequential := func(name string, index []LineIndexEntry) {
+		t.Helper()
+		got, err := SplitChunksIndexed(ctx, bytes.NewReader(data), size, 4, index)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("%s: %d chunks, want %d", name, len(got), len(want))
+		}
+		for i := range got {
+			if got[i] != want[i] {
+				t.Fatalf("%s: chunk %d = %+v, want %+v (wrong line numbers must fall back)", name, i, got[i], want[i])
+			}
+		}
+	}
+	shift := func(d int64) []LineIndexEntry {
+		cp := append([]LineIndexEntry(nil), good...)
+		for i := range cp {
+			cp[i].Line += d
+		}
+		return cp
+	}
+	assertSequential("uniform +7", shift(7))
+	assertSequential("uniform -1", shift(-1))
+	// A single corrupted entry: the first entry's count catches entry 0, and a
+	// corrupted line on any entry breaks strict monotonicity or the count.
+	first := append([]LineIndexEntry(nil), good...)
+	first[0].Line += 3
+	assertSequential("first entry +3", first)
 }
 
 func TestSplitChunksIndexedReadsLittle(t *testing.T) {

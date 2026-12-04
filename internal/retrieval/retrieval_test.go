@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -151,8 +152,8 @@ func TestFetchTracksStatePerJob(t *testing.T) {
 	if !res2.Jobs[0].FromCache {
 		t.Fatalf("expected cached reuse for job 10: %#v", res2.Jobs[0])
 	}
-	if res2.Jobs[1].State != Missing {
-		t.Fatalf("missing logs must be re-attempted, got %s", res2.Jobs[1].State)
+	if res2.Jobs[1].State != Missing || !res2.Jobs[1].FromCache {
+		t.Fatalf("missing logs must be negatively cached within the TTL, got %s (fromCache=%v)", res2.Jobs[1].State, res2.Jobs[1].FromCache)
 	}
 	// Partial logs are re-fetched rather than trusted.
 	if res2.Jobs[6].FromCache {
@@ -189,10 +190,14 @@ func TestFetchCancelledContext(t *testing.T) {
 	store := cache.New(t.TempDir())
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := Fetch(ctx, c, store, github.Repo{Owner: "o", Name: "r"}, github.Run{ID: 1, Attempt: 1},
+	res, err := Fetch(ctx, c, store, github.Repo{Owner: "o", Name: "r"}, github.Run{ID: 1, Attempt: 1},
 		[]github.Job{{ID: 20, Name: "a", Status: "completed"}}, Options{})
 	if err == nil {
 		t.Fatal("expected cancellation error")
+	}
+	// Cancelling before any work still returns a (empty) partial result, not nil.
+	if res == nil || res.Total != 1 || res.Retrieved != 0 {
+		t.Fatalf("cancelled-before-work result = %#v, want an empty partial result", res)
 	}
 }
 
@@ -603,4 +608,215 @@ func TestFetchRecordsLineIndex(t *testing.T) {
 		t.Fatal("expected a cache hit")
 	}
 	check(res2.Jobs[0], "cache hit")
+}
+
+// A8: a typed 404 is negatively cached for a short TTL so a report regenerated
+// in a loop does not re-issue the redirect+404 per expired log; a transient
+// failure is not cached; --refresh and an expired TTL both re-request.
+func TestFetchNegativeCachesMissing(t *testing.T) {
+	var missingHits, failedHits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/jobs/40/logs"):
+			missingHits.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"message":"Not Found"}`)
+		case strings.HasSuffix(r.URL.Path, "/jobs/41/logs"):
+			failedHits.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			io.WriteString(w, "boom")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	c := github.NewClient("")
+	c.BaseURL = srv.URL
+	c.MaxRetries = 0
+	store := cache.New(t.TempDir())
+	repo := github.Repo{Owner: "o", Name: "r"}
+	run := github.Run{ID: 90, Attempt: 1}
+	jobs := []github.Job{
+		{ID: 40, Name: "expired", Status: "completed", Conclusion: "success"},
+		{ID: 41, Name: "server-error", Status: "completed", Conclusion: "failure"},
+	}
+	fetch := func(opt Options) *Result {
+		t.Helper()
+		res, err := Fetch(context.Background(), c, store, repo, run, jobs, opt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	res := fetch(Options{Concurrency: 1})
+	if res.Jobs[0].State != Missing || res.Jobs[1].State != Failed {
+		t.Fatalf("states = %s, %s", res.Jobs[0].State, res.Jobs[1].State)
+	}
+	if missingHits.Load() != 1 || failedHits.Load() != 1 {
+		t.Fatalf("first fetch hits: missing=%d failed=%d", missingHits.Load(), failedHits.Load())
+	}
+	res2 := fetch(Options{Concurrency: 1})
+	if !res2.Jobs[0].FromCache || res2.Jobs[0].State != Missing {
+		t.Fatalf("negative cache hit expected: %#v", res2.Jobs[0])
+	}
+	if missingHits.Load() != 1 {
+		t.Fatalf("missing re-requested within TTL: %d", missingHits.Load())
+	}
+	if res2.Jobs[1].FromCache || failedHits.Load() != 2 {
+		t.Fatalf("transient failure must be re-attempted: fromCache=%v hits=%d", res2.Jobs[1].FromCache, failedHits.Load())
+	}
+	fetch(Options{Concurrency: 1, Refresh: true})
+	if missingHits.Load() != 2 {
+		t.Fatalf("refresh must re-request the miss: %d", missingHits.Load())
+	}
+	rec, ok, err := store.LoadLogRecord(repo, run.ID, 1, 40)
+	if err != nil || !ok {
+		t.Fatalf("load: ok=%v err=%v", ok, err)
+	}
+	rec.RetrievedAt = time.Now().Add(-2 * missingTTL)
+	if err := store.SaveLogRecord(repo, run.ID, 1, rec); err != nil {
+		t.Fatal(err)
+	}
+	fetch(Options{Concurrency: 1})
+	if missingHits.Load() != 3 {
+		t.Fatalf("expired TTL must re-request: %d", missingHits.Load())
+	}
+}
+
+// A3: a cancelled Fetch returns the jobs that completed before the cancel, not
+// nil, so the caller keeps the "already cached" information.
+func TestFetchCancelledReturnsPartial(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "line one\nline two\n")
+	}))
+	defer srv.Close()
+	c := github.NewClient("")
+	c.BaseURL = srv.URL
+	c.MaxRetries = 0
+	store := cache.New(t.TempDir())
+	repo := github.Repo{Owner: "o", Name: "r"}
+	run := github.Run{ID: 91, Attempt: 1}
+	jobs := []github.Job{
+		{ID: 50, Name: "first", Status: "completed", Conclusion: "success"},
+		{ID: 51, Name: "second", Status: "completed", Conclusion: "success"},
+		{ID: 52, Name: "third", Status: "completed", Conclusion: "success"},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var once sync.Once
+	res, err := Fetch(ctx, c, store, repo, run, jobs, Options{
+		Concurrency: 1,
+		OnResult:    func(JobResult) { once.Do(cancel) },
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if res == nil {
+		t.Fatal("cancelled Fetch discarded the partial result")
+	}
+	if res.Jobs[0].State != Complete {
+		t.Fatalf("first job should be complete in the partial result: %#v", res.Jobs[0])
+	}
+	if res.Retrieved < 1 {
+		t.Fatalf("partial result lost the completed job: %#v", res)
+	}
+}
+
+// A2 (load-time): an index that disagrees with the record's independent line
+// total is dropped on a cache hit, so the chunked scan falls back to counting
+// rather than trusting wrong line numbers. A consistent index is kept.
+func TestFetchDropsInconsistentLineIndex(t *testing.T) {
+	var b strings.Builder
+	for b.Len() < 3*inspection.LineIndexStep {
+		fmt.Fprintf(&b, "line %d of the job log\n", b.Len())
+	}
+	content := b.String()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, content)
+	}))
+	defer srv.Close()
+	c := github.NewClient("")
+	c.BaseURL = srv.URL
+	c.MaxRetries = 0
+	store := cache.New(t.TempDir())
+	repo := github.Repo{Owner: "o", Name: "r"}
+	run := github.Run{ID: 92, Attempt: 1}
+	jobs := []github.Job{{ID: 60, Name: "big", Status: "completed", Conclusion: "success"}}
+	res, err := Fetch(context.Background(), c, store, repo, run, jobs, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Jobs[0].LineIndex) == 0 {
+		t.Fatal("expected an index")
+	}
+	res2, err := Fetch(context.Background(), c, store, repo, run, jobs, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res2.Jobs[0].FromCache || len(res2.Jobs[0].LineIndex) == 0 {
+		t.Fatalf("consistent cache hit dropped the index: %#v", res2.Jobs[0])
+	}
+	rec, _, err := store.LoadLogRecord(repo, run.ID, 1, 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Lines = 1 // the index's last entry now names a line past the total
+	if err := store.SaveLogRecord(repo, run.ID, 1, rec); err != nil {
+		t.Fatal(err)
+	}
+	res3, err := Fetch(context.Background(), c, store, repo, run, jobs, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res3.Jobs[0].FromCache {
+		t.Fatal("expected a cache hit")
+	}
+	if len(res3.Jobs[0].LineIndex) != 0 {
+		t.Fatalf("inconsistent index must be dropped: %d entries", len(res3.Jobs[0].LineIndex))
+	}
+}
+
+// A6: a 304 on a previously-Partial log whose job has since completed keeps the
+// Partial state (the bytes really are the partial ones) but refreshes the reason
+// so it no longer asserts the job is still running.
+func TestFetch304PartialReason(t *testing.T) {
+	payload := "partial output\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"v1"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"v1"`)
+		io.WriteString(w, payload)
+	}))
+	defer srv.Close()
+	c := github.NewClient("")
+	c.BaseURL = srv.URL
+	c.MaxRetries = 0
+	store := cache.New(t.TempDir())
+	repo := github.Repo{Owner: "o", Name: "r"}
+	run := github.Run{ID: 93, Attempt: 1}
+	running := []github.Job{{ID: 70, Name: "job", Status: "in_progress"}}
+	first, err := Fetch(context.Background(), c, store, repo, run, running, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Jobs[0].State != Partial {
+		t.Fatalf("running job should be Partial: %#v", first.Jobs[0])
+	}
+	completed := []github.Job{{ID: 70, Name: "job", Status: "completed", Conclusion: "success"}}
+	second, err := Fetch(context.Background(), c, store, repo, run, completed, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := second.Jobs[0]
+	if got.State != Partial {
+		t.Fatalf("304 must not promote Partial to Complete: %#v", got)
+	}
+	if !got.FromCache {
+		t.Fatalf("304 should be a cache hit: %#v", got)
+	}
+	if got.Reason != "log unchanged since last retrieval, when the job had not completed" {
+		t.Fatalf("stale or wrong reason: %q", got.Reason)
+	}
 }

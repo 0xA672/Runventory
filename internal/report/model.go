@@ -4,6 +4,7 @@ package report
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -45,21 +46,25 @@ type Finding struct {
 
 // Job is one job in a report.
 type Job struct {
-	ID          int64     `json:"id"`
-	Name        string    `json:"name"`
-	Status      string    `json:"status"`
-	Conclusion  string    `json:"conclusion"`
-	StartedAt   string    `json:"started_at,omitempty"`
-	CompletedAt string    `json:"completed_at,omitempty"`
-	LogStatus   string    `json:"log_status"`
-	LogFile     string    `json:"log_file,omitempty"`
-	LogBytes    int64     `json:"log_bytes"`
-	LogLines    int       `json:"log_lines"`
-	LogReason   string    `json:"log_reason,omitempty"`
-	LogCached   bool      `json:"log_cached"`
-	Steps       []Step    `json:"steps,omitempty"`
-	FailedSteps []string  `json:"failed_steps,omitempty"`
-	Findings    []Finding `json:"findings,omitempty"`
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	Status      string `json:"status"`
+	Conclusion  string `json:"conclusion"`
+	StartedAt   string `json:"started_at,omitempty"`
+	CompletedAt string `json:"completed_at,omitempty"`
+	LogStatus   string `json:"log_status"`
+	LogFile     string `json:"log_file,omitempty"`
+	LogBytes    int64  `json:"log_bytes"`
+	LogLines    int    `json:"log_lines"`
+	LogReason   string `json:"log_reason,omitempty"`
+	LogCached   bool   `json:"log_cached"`
+	// LogRetrievedAt is when the log content was retrieved (RFC3339). It makes
+	// the staleness of a cached or negatively-cached result visible, so a miss
+	// served from the negative cache can be aged at a glance.
+	LogRetrievedAt string    `json:"log_retrieved_at,omitempty"`
+	Steps          []Step    `json:"steps,omitempty"`
+	FailedSteps    []string  `json:"failed_steps,omitempty"`
+	Findings       []Finding `json:"findings,omitempty"`
 }
 
 // Failed reports whether the job conclusion is unsuccessful.
@@ -101,6 +106,10 @@ type Input struct {
 	Jobs     []github.Job
 	Results  []retrieval.JobResult
 	Findings map[int64][]inspection.Finding
+	// TruncatedLines maps job IDs to the number of lines that exceeded the scan
+	// line limit and were matched on a prefix only, so a "no errors" conclusion
+	// can be qualified rather than implying a clean log.
+	TruncatedLines map[int64]int
 	// LogFiles maps job IDs to report-relative log paths, when exported.
 	LogFiles map[int64]string
 	Now      time.Time
@@ -168,6 +177,7 @@ func Build(in Input) *Report {
 			j.LogLines = res.Lines
 			j.LogReason = res.Reason
 			j.LogCached = res.FromCache
+			j.LogRetrievedAt = rfc3339(res.RetrievedAt)
 			if res.State.Retrieved() {
 				retrieved++
 			}
@@ -181,6 +191,13 @@ func Build(in Input) *Report {
 				finding.Source = j.LogFile
 			}
 			j.Findings = append(j.Findings, finding)
+		}
+		// A scan that truncated over-long lines could have missed errors past the
+		// prefix; surface that so a "no findings" job is not read as a clean log.
+		if n := in.TruncatedLines[gj.ID]; n > 0 {
+			r.Warnings = append(r.Warnings, fmt.Sprintf(
+				"%s: %d line(s) longer than %d bytes were evaluated on a prefix only; errors past the prefix are not found",
+				gj.Name, n, inspection.DefaultMaxLineBytes))
 		}
 		r.Jobs = append(r.Jobs, j)
 	}

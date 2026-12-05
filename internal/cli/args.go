@@ -62,8 +62,8 @@ type Options struct {
 	Failed bool
 	Job    string
 
-	Grep         string
-	GrepRe       *regexp.Regexp
+	Grep   string
+	GrepRe *regexp.Regexp
 	// GrepLiteral is set when --grep has no metacharacters, so scanning can use
 	// a byte search instead of the regexp engine.
 	GrepLiteral  []byte

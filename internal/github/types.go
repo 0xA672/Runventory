@@ -39,12 +39,12 @@ func (r Repo) Validate() error {
 // Run is a workflow run. Attempt identifies which attempt of the run the
 // metadata describes.
 type Run struct {
-	ID           int64     `json:"id"`
-	RunNumber    int64     `json:"run_number"`
-	Attempt      int       `json:"run_attempt"`
-	WorkflowID   int64     `json:"workflow_id"`
-	Name         string    `json:"name"`
-	Path         string    `json:"path"`
+	ID           int64                `json:"id"`
+	RunNumber    int64                `json:"run_number"`
+	Attempt      int                  `json:"run_attempt"`
+	WorkflowID   int64                `json:"workflow_id"`
+	Name         string               `json:"name"`
+	Path         string               `json:"path"`
 	HeadSHA      string               `json:"head_sha"`
 	HeadBranch   string               `json:"head_branch"`
 	Event        string               `json:"event"`

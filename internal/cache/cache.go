@@ -219,7 +219,7 @@ func writeJSON(path string, v any) error {
 
 // RunEntry is cached run metadata.
 type RunEntry struct {
-	CachedAt time.Time  `json:"cached_at"`
+	CachedAt time.Time `json:"cached_at"`
 	// ETag is the response validator for a conditional re-fetch; empty when the
 	// server offered none.
 	ETag string     `json:"etag,omitempty"`

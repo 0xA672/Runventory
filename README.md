@@ -11,6 +11,44 @@ directly; the GitHub CLI is **not** a runtime dependency.
 
 ---
 
+## Install
+
+Requirements: Go 1.22+. `rnv` runs entirely from the Go standard library, so a single
+`go install` is all you need.
+
+```bash
+# Install into $GOBIN (default: $HOME/go/bin) and add it to your PATH
+go install github.com/0xA672/rnv/cmd/rnv@latest
+
+# Or build a binary directly (go.mod pins the version, so @latest is equivalent)
+go build -o rnv github.com/0xA672/rnv/cmd/rnv
+```
+
+Verify:
+
+```bash
+# Verify
+rnv --version
+rnv --help
+```
+
+> **Windows:** the binary is named `rnv.exe`.
+>
+> **No release assets yet.** `@latest` resolves the module, not a tag — install from a
+> pseudo-version once you tag releases (`git tag v0.1.0`, then `@v0.1.0` works).
+
+Other options:
+
+- **From a checkout:** `git clone https://github.com/0xA672/Runventory && cd Runventory && go build ./cmd/rnv`
+- **No Go at all:** grab a prebuilt binary from an organization that mirrors one, or
+  build on CI (`go build -o rnv ./cmd/rnv` takes seconds — it is stdlib only).
+
+Dependencies: `git` is required for run discovery (it resolves the current branch/commit).
+`gh` is optional — only used as a last-resort token source. Public repos work with no
+token at all.
+
+---
+
 ## Build
 
 ```bash
@@ -102,9 +140,10 @@ Resolution order:
 1. `--token`
 2. `GH_TOKEN`
 3. `GITHUB_TOKEN`
-4. `gh auth token` — only when `gh` is installed (optional)
+4. `gh auth token` — only when `gh` is installed (optional, last resort)
 
-Unauthenticated access works for public repositories. Tokens are never printed, never
+Unauthenticated access works for public repositories (see also *Install* above).
+Tokens are never printed, never
 written into reports or logs, and are dropped when a log download redirects to a
 different host. Authentication failures report the source that was used and how to fix
 it (exit code 3).

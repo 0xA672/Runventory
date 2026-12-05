@@ -100,7 +100,7 @@ func (a *App) RunContext(ctx context.Context, args []string) int {
 	a.verbose = opt.Verbose
 	a.forceRefresh = opt.Refresh
 
-	if opt.Command == "cache" {
+	if opt.Command == CommandCache {
 		return a.runCache(opt)
 	}
 
@@ -163,9 +163,9 @@ func (a *App) RunContext(ctx context.Context, args []string) int {
 		// complete and empty, not a failed retrieval. Fall through to the
 		// command so each format still emits a valid document (`"jobs": []`).
 		switch opt.Command {
-		case "show":
+		case CommandShow:
 			return a.cmdShow(ctx, opt, client, store, resolved, jobs)
-		case "jobs":
+		case CommandJobs:
 			return a.cmdJobs(ctx, opt, client, store, resolved, jobs)
 		default:
 			return a.checkConclusion(resolved, opt)
@@ -173,15 +173,15 @@ func (a *App) RunContext(ctx context.Context, args []string) int {
 	}
 
 	switch opt.Command {
-	case "show":
+	case CommandShow:
 		return a.cmdShow(ctx, opt, client, store, resolved, jobs)
-	case "jobs":
+	case CommandJobs:
 		return a.cmdJobs(ctx, opt, client, store, resolved, jobs)
-	case "job":
+	case CommandJob:
 		return a.cmdJob(ctx, opt, client, store, resolved, jobs)
-	case "logs":
+	case CommandLogs:
 		return a.cmdLogs(ctx, opt, client, store, resolved, jobs)
-	case "export":
+	case CommandExport:
 		return a.cmdExport(ctx, opt, client, store, resolved, jobs)
 	default:
 		a.errorf("rnv: unsupported command %q", opt.Command)
@@ -488,7 +488,7 @@ func defaultIsTerminal(w io.Writer) bool {
 
 // useColor reports whether ANSI color should be emitted.
 func (a *App) useColor(opt Options) bool {
-	if opt.NoColor || opt.Plain || opt.Format != "text" {
+	if opt.NoColor || opt.Plain || opt.Format != FormatText {
 		return false
 	}
 	if os.Getenv("NO_COLOR") != "" {

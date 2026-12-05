@@ -11,6 +11,7 @@ import (
 	"github.com/0xA672/rnv/internal/discovery"
 	"github.com/0xA672/rnv/internal/github"
 	"github.com/0xA672/rnv/internal/inspection"
+	"github.com/0xA672/rnv/internal/lifecycle"
 	"github.com/0xA672/rnv/internal/retrieval"
 )
 
@@ -19,6 +20,39 @@ const SchemaVersion = 1
 
 // ToolName is recorded in generated reports.
 const ToolName = "rnv"
+
+// LogStatus describes whether a job log is part of a report. These are the
+// values a report's job entry carries; the per-job retrieval outcome lives in
+// [retrieval.State], and the two are related but distinct: LogStatus is a
+// report-layer label, retrieval.State is a retrieval-layer outcome.
+type LogStatus string
+
+const (
+	// LogStatusComplete means the full log was retrieved.
+	LogStatusComplete LogStatus = "complete"
+	// LogStatusPartial means some log content was retrieved.
+	LogStatusPartial LogStatus = "partial"
+	// LogStatusMissing means the server has no log for the job.
+	LogStatusMissing LogStatus = "missing"
+	// LogStatusFailed means retrieval was attempted and failed.
+	LogStatusFailed LogStatus = "failed"
+	// LogStatusNotRetrieved means retrieval was not attempted for this job.
+	LogStatusNotRetrieved LogStatus = "not-retrieved"
+)
+
+// RetrievalStatus is the overall retrieval outcome for a report.
+type RetrievalStatusValue string
+
+const (
+	// RetrievalComplete means every job log was fully retrieved.
+	RetrievalComplete RetrievalStatusValue = "complete"
+	// RetrievalPartial means some logs were retrieved but not all.
+	RetrievalPartial RetrievalStatusValue = "partial"
+	// RetrievalFailed means no logs could be retrieved.
+	RetrievalFailed RetrievalStatusValue = "failed"
+	// RetrievalNotAttempted means log retrieval was not run.
+	RetrievalNotAttempted RetrievalStatusValue = "not-attempted"
+)
 
 // RetrievalStatus is the completeness block of a report.
 type RetrievalStatus struct {
@@ -68,9 +102,7 @@ type Job struct {
 }
 
 // Failed reports whether the job conclusion is unsuccessful.
-func (j Job) Failed() bool {
-	return j.Conclusion == "failure" || j.Conclusion == "timed_out" || j.Conclusion == "startup_failure"
-}
+func (j Job) Failed() bool { return lifecycle.Conclusion(j.Conclusion).Failed() }
 
 // Report is the complete description of one run attempt.
 type Report struct {
@@ -137,8 +169,8 @@ func Build(in Input) *Report {
 		RunID:            run.ID,
 		RunNumber:        run.RunNumber,
 		Attempt:          run.Attempt,
-		Status:           run.Status,
-		Conclusion:       orUnknown(run.Conclusion),
+		Status:           string(run.Status),
+		Conclusion:       orUnknown(string(run.Conclusion)),
 		CreatedAt:        rfc3339(run.CreatedAt),
 		RunStartedAt:     rfc3339(run.RunStartedAt),
 		UpdatedAt:        rfc3339(run.UpdatedAt),
@@ -155,15 +187,15 @@ func Build(in Input) *Report {
 		j := Job{
 			ID:          gj.ID,
 			Name:        gj.Name,
-			Status:      gj.Status,
-			Conclusion:  orUnknown(gj.Conclusion),
+			Status:      string(gj.Status),
+			Conclusion:  orUnknown(string(gj.Conclusion)),
 			StartedAt:   rfc3339Ptr(gj.StartedAt),
 			CompletedAt: rfc3339Ptr(gj.CompletedAt),
-			LogStatus:   "not-retrieved",
+			LogStatus:   string(LogStatusNotRetrieved),
 		}
 		for _, st := range gj.Steps {
 			j.Steps = append(j.Steps, Step{
-				Number: st.Number, Name: st.Name, Status: st.Status, Conclusion: orUnknown(st.Conclusion),
+				Number: st.Number, Name: st.Name, Status: string(st.Status), Conclusion: orUnknown(string(st.Conclusion)),
 			})
 		}
 		if fs := gj.FailedSteps(); len(fs) > 0 {
@@ -203,44 +235,22 @@ func Build(in Input) *Report {
 	}
 
 	if in.Results != nil {
-		r.Retrieval = RetrievalStatus{
-			Status:        string(overallState(in.Results)),
-			RetrievedJobs: retrieved,
-			TotalJobs:     len(in.Jobs),
-		}
+		r.Retrieval = RetrievalStatus{Status: string(overallState(in.Results)), RetrievedJobs: retrieved, TotalJobs: len(in.Jobs)}
 		for _, res := range in.Results {
 			if res.State == retrieval.Missing || res.State == retrieval.Failed {
 				r.Warnings = append(r.Warnings, res.Job.Name+": "+res.Reason)
 			}
 		}
 	} else {
-		r.Retrieval = RetrievalStatus{Status: "not-attempted", TotalJobs: len(in.Jobs)}
+		r.Retrieval = RetrievalStatus{Status: string(RetrievalNotAttempted), TotalJobs: len(in.Jobs)}
 	}
 	return r
 }
 
+// overallState derives the aggregate retrieval status. It delegates to
+// retrieval.OverallState so the report and the retrieval layer agree.
 func overallState(results []retrieval.JobResult) retrieval.State {
-	if len(results) == 0 {
-		return retrieval.Complete
-	}
-	complete, retrieved := 0, 0
-	for _, res := range results {
-		switch res.State {
-		case retrieval.Complete:
-			complete++
-			retrieved++
-		case retrieval.Partial:
-			retrieved++
-		}
-	}
-	switch {
-	case complete == len(results):
-		return retrieval.Complete
-	case retrieved > 0:
-		return retrieval.Partial
-	default:
-		return retrieval.Failed
-	}
+	return retrieval.OverallState(results)
 }
 
 func orUnknown(s string) string {
@@ -294,4 +304,4 @@ func (r *Report) Findings() []Finding {
 }
 
 // Complete reports whether every job log was retrieved.
-func (r *Report) Complete() bool { return r.Retrieval.Status == string(retrieval.Complete) }
+func (r *Report) Complete() bool { return r.Retrieval.Status == string(RetrievalComplete) }

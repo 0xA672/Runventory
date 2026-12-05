@@ -11,9 +11,43 @@ import (
 // Version is the tool version reported by --version.
 const Version = "0.1.0"
 
+// Command identifies a CLI subcommand. Making this a named type means the
+// valid set is discoverable from the type rather than from reading the
+// parser, and a new command is added by extending the constants rather than
+// by hunting for string comparisons in the dispatch.
+type Command string
+
+const (
+	CommandShow   Command = "show"
+	CommandJobs   Command = "jobs"
+	CommandJob    Command = "job"
+	CommandLogs   Command = "logs"
+	CommandExport Command = "export"
+	CommandCache  Command = "cache"
+)
+
+// Format is the output format for reports and summaries.
+type Format string
+
+const (
+	FormatText Format = "text"
+	FormatJSON Format = "json"
+	FormatLLM  Format = "llm"
+)
+
+// FindingsScope controls which logs are scanned for heuristic error lines.
+type FindingsScope string
+
+const (
+	// FindingsFailedOnly scans only failed jobs' logs (the default).
+	FindingsFailedOnly FindingsScope = "failed"
+	// FindingsAllJobs scans every retrieved log regardless of conclusion.
+	FindingsAllJobs FindingsScope = "all"
+)
+
 // Options is the parsed command line.
 type Options struct {
-	Command    string
+	Command    Command
 	Positional []string
 
 	RunID   int64
@@ -39,7 +73,7 @@ type Options struct {
 	Stdout bool
 	NoLogs bool
 
-	Format string
+	Format Format
 	Out    string
 	Force  bool
 
@@ -61,8 +95,8 @@ type Options struct {
 	MaxSize int64
 	MaxAge  time.Duration
 	// Findings selects which logs are scanned for heuristic findings:
-	// FindingsFailed (the default) or FindingsAll.
-	Findings string
+	// FindingsFailedOnly (the default) or FindingsAllJobs.
+	Findings FindingsScope
 
 	// seen records the flags given explicitly, so per-command validation can
 	// tell "not specified" from "specified with a zero value".
@@ -70,9 +104,11 @@ type Options struct {
 }
 
 // --findings values: which retrieved logs are scanned for error lines.
+// These aliases keep existing call sites compiling while the typed constants
+// above are the canonical names.
 const (
-	FindingsFailed = "failed"
-	FindingsAll    = "all"
+	FindingsFailed = string(FindingsFailedOnly)
+	FindingsAll    = string(FindingsAllJobs)
 )
 
 var boolFlags = map[string]bool{
@@ -130,7 +166,7 @@ func ParseArgs(args []string) (Options, error) {
 		Timeout:     120 * time.Second,
 		Concurrency: 4,
 		MaxLogBytes: 256 << 20,
-		Findings:    FindingsFailed,
+		Findings:    FindingsFailedOnly,
 	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -212,7 +248,7 @@ func ParseArgs(args []string) (Options, error) {
 			continue
 		}
 		if commands[a] && opt.Command == "" {
-			opt.Command = a
+			opt.Command = Command(a)
 			continue
 		}
 		opt.Positional = append(opt.Positional, a)
@@ -245,19 +281,19 @@ const maxContextLines = 1000
 // script authors cannot afford.
 var commandOnlyFlags = []struct {
 	name    string
-	applies []string
+	applies []Command
 }{
-	{"job", []string{"logs", "export", "job"}},
-	{"grep", []string{"logs"}},
-	{"context", []string{"logs"}},
-	{"limit", []string{"logs"}},
-	{"stdout", []string{"logs"}},
-	{"out", []string{"export"}},
-	{"force", []string{"export"}},
-	{"no-logs", []string{"show"}},
-	{"findings", []string{"show", "job", "export"}},
-	{"max-size", []string{"cache"}},
-	{"max-age", []string{"cache"}},
+	{"job", []Command{CommandLogs, CommandExport, CommandJob}},
+	{"grep", []Command{CommandLogs}},
+	{"context", []Command{CommandLogs}},
+	{"limit", []Command{CommandLogs}},
+	{"stdout", []Command{CommandLogs}},
+	{"out", []Command{CommandExport}},
+	{"force", []Command{CommandExport}},
+	{"no-logs", []Command{CommandShow}},
+	{"findings", []Command{CommandShow, CommandJob, CommandExport}},
+	{"max-size", []Command{CommandCache}},
+	{"max-age", []Command{CommandCache}},
 }
 
 // validateFlags rejects command-specific flags given to a command that cannot
@@ -268,15 +304,16 @@ func (o *Options) validateFlags() error {
 			continue
 		}
 		applies := false
+		labels := make([]string, 0, len(f.applies))
 		for _, cmd := range f.applies {
+			labels = append(labels, string(cmd))
 			if cmd == o.Command {
 				applies = true
-				break
 			}
 		}
 		if !applies {
 			return fmt.Errorf("--%s does not apply to %q; it applies to: %s",
-				f.name, o.Command, strings.Join(f.applies, ", "))
+				f.name, o.Command, strings.Join(labels, ", "))
 		}
 	}
 	return nil
@@ -350,15 +387,15 @@ func setValue(opt *Options, name, val string) error {
 		}
 		opt.Attempt = n
 	case "format":
-		opt.Format = strings.ToLower(val)
+		opt.Format = Format(strings.ToLower(val))
 	case "out", "output":
 		opt.Out = val
 	case "findings":
 		v := strings.ToLower(val)
-		if v != FindingsAll && v != FindingsFailed {
-			return fmt.Errorf("--findings expects %q or %q, got %q", FindingsFailed, FindingsAll, val)
+		if v != string(FindingsAllJobs) && v != string(FindingsFailedOnly) {
+			return fmt.Errorf("--findings expects %q or %q, got %q", FindingsFailedOnly, FindingsAllJobs, val)
 		}
-		opt.Findings = v
+		opt.Findings = FindingsScope(v)
 	case "max-size":
 		n, err := strconv.ParseInt(val, 10, 64)
 		if err != nil || n < 0 {
@@ -417,23 +454,23 @@ func parseDuration(v string) (time.Duration, error) {
 
 func (o *Options) normalize() error {
 	if o.Command == "" {
-		o.Command = "show"
+		o.Command = CommandShow
 	}
-	if !commands[o.Command] {
+	if !commands[string(o.Command)] {
 		return fmt.Errorf("unknown command %q", o.Command)
 	}
 	if o.Format == "" {
-		o.Format = "text"
+		o.Format = FormatText
 	}
 	switch o.Format {
-	case "text", "json", "llm":
+	case FormatText, FormatJSON, FormatLLM:
 	default:
 		return fmt.Errorf("--format must be text, json or llm, got %q", o.Format)
 	}
 
 	pos := o.Positional
 	switch o.Command {
-	case "show":
+	case CommandShow:
 		if len(pos) > 0 {
 			if o.RunID != 0 {
 				return fmt.Errorf("run ID given twice")
@@ -448,7 +485,7 @@ func (o *Options) normalize() error {
 		if len(pos) > 0 {
 			return fmt.Errorf("unexpected argument %q", pos[0])
 		}
-	case "job":
+	case CommandJob:
 		if len(pos) > 0 {
 			if o.Job != "" {
 				return fmt.Errorf("job given twice")
@@ -462,11 +499,11 @@ func (o *Options) normalize() error {
 		if len(pos) > 0 {
 			return fmt.Errorf("unexpected argument %q", pos[0])
 		}
-	case "jobs", "logs", "export":
+	case CommandJobs, CommandLogs, CommandExport:
 		if len(pos) > 0 {
 			return fmt.Errorf("unexpected argument %q", pos[0])
 		}
-	case "cache":
+	case CommandCache:
 		if len(pos) > 1 {
 			return fmt.Errorf("cache takes at most one action (info, clear or prune)")
 		}
@@ -499,10 +536,10 @@ func (o *Options) normalize() error {
 			o.GrepLiteral = []byte(o.Grep)
 		}
 	}
-	if o.Command == "export" && o.Out == "" {
+	if o.Command == CommandExport && o.Out == "" {
 		o.Out = "ci-report"
 	}
-	if o.Command == "logs" && o.Format != "text" {
+	if o.Command == CommandLogs && o.Format != FormatText {
 		return fmt.Errorf("logs supports text output only")
 	}
 	if o.Plain {

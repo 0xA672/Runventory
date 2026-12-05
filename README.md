@@ -384,6 +384,7 @@ conclusion is unsuccessful. Retrieval incompleteness (6) is reported ahead of `-
 | `cmd/rnv` | entry point, signal handling |
 | `internal/cli` | argument parsing, command dispatch, exit codes |
 | `internal/github` | REST client, credentials, pagination, retries, log download |
+| `internal/lifecycle` | run, job and step states and conclusions (the execution state machine) |
 | `internal/discovery` | remote parsing, git context, run and job selection |
 | `internal/retrieval` | log acquisition, ZIP handling, completeness tracking |
 | `internal/archive` | defensive ZIP reading |
@@ -391,6 +392,65 @@ conclusion is unsuccessful. Retrieval incompleteness (6) is reported ahead of `-
 | `internal/report` | terminal, JSON, Markdown and LLM output, export |
 | `internal/cache` | deterministic local cache |
 | `internal/fsutil` | atomic writes, directory statistics |
+
+---
+
+## State machines
+
+Runventory models several concepts as explicit state machines. Centralising the
+vocabulary means a new value from GitHub's API is handled in one place rather
+than in the dozen sites that previously compared raw strings.
+
+### Execution lifecycle (`internal/lifecycle`)
+
+GitHub Actions models execution as two independent axes:
+
+| Axis | Type | Values |
+|---|---|---|
+| Phase | `lifecycle.Status` | `queued`, `in_progress`, `completed`, `waiting`, `pending`, `requested` |
+| Outcome | `lifecycle.Conclusion` | `success`, `failure`, `timed_out`, `cancelled`, `skipped`, `neutral`, `action_required`, `startup_failure` |
+
+A run, job or step always has a Status. A Conclusion is set only once Status
+reaches `completed`. The lifecycle package provides:
+
+- `Status.Complete()`, `Running()`, `Pending()` — phase queries
+- `Conclusion.Failed()`, `Succeeded()`, `Done()` — outcome queries
+- `ConclusionLabel(conclusion, status)` — the single entry point for badge text (`PASS`, `FAIL`, `SKIP`, `CANCEL`, `RUN`, `QUEUE`, …)
+- `Color(conclusion, status)` — centralised ANSI palette
+
+Every other package derives labels, colors, exit codes and selection policies
+from these primitives instead of comparing raw strings.
+
+### Retrieval state (`internal/retrieval`)
+
+Retrieval outcomes are independent of CI outcomes: a failed CI run with
+complete logs is a complete retrieval. Per-job states:
+
+| State | Meaning |
+|---|---|
+| `Complete` | the full available log was retrieved |
+| `Partial` | retrieval succeeded but content may be incomplete |
+| `Missing` | the server has no log for the job |
+| `Failed` | retrieval was attempted and failed |
+
+The aggregate status is derived by `retrieval.OverallState` — a single source
+of truth shared by `Result.summarize` and the report builder.
+
+### CLI types (`internal/cli`)
+
+Commands, formats and findings scope are named types rather than raw strings:
+
+| Type | Values |
+|---|---|
+| `Command` | `show`, `jobs`, `job`, `logs`, `export`, `cache` |
+| `Format` | `text`, `json`, `llm` |
+| `FindingsScope` | `failed`, `all` |
+
+### Authentication (`internal/github`)
+
+`AuthSource` records where the token came from: `flag`, `GH_TOKEN`,
+`GITHUB_TOKEN`, `gh auth token`, or `none`. The resolution order is encoded in
+the constants rather than in a comment.
 
 ---
 

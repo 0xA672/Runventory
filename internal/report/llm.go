@@ -13,7 +13,7 @@ func jobLogRef(j Job) string {
 	if j.LogFile != "" {
 		return j.LogFile
 	}
-	if j.LogStatus == "not-retrieved" {
+	if j.LogStatus == string(LogStatusNotRetrieved) {
 		return "(not retrieved)"
 	}
 	return "(cached locally, not exported)"
@@ -81,7 +81,7 @@ func (r *Report) WriteLLM(w io.Writer) {
 
 	printf("\n## Logs\n\n")
 	for _, j := range r.Jobs {
-		if j.LogStatus == "missing" || j.LogStatus == "failed" {
+		if j.LogStatus == string(LogStatusMissing) || j.LogStatus == string(LogStatusFailed) {
 			printf("- %s: UNAVAILABLE — %s\n", oneLine(j.Name), orDash(oneLine(j.LogReason)))
 			continue
 		}
@@ -168,7 +168,7 @@ func (r *Report) Markdown() string {
 	for _, warn := range r.Warnings {
 		fmt.Fprintf(&b, "- unavailable: %s\n", warn)
 	}
-	if r.Retrieval.Status != "complete" {
+	if r.Retrieval.Status != string(RetrievalComplete) {
 		b.WriteString("- the run conclusion is independent of retrieval status; some evidence may be missing\n")
 	}
 

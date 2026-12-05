@@ -157,9 +157,7 @@ func SelectRun(runs []github.Run, opt SelectOptions) (Selection, error) {
 	return Selection{Run: best, Reason: reason, Candidates: matched}, nil
 }
 
-func runFailed(r github.Run) bool {
-	return r.Conclusion == "failure" || r.Conclusion == "timed_out" || r.Conclusion == "startup_failure"
-}
+func runFailed(r github.Run) bool { return r.Conclusion.Failed() }
 
 func shaMatches(runSHA, want string) bool {
 	runSHA = strings.ToLower(strings.TrimSpace(runSHA))

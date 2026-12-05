@@ -13,6 +13,7 @@ import (
 	"github.com/0xA672/rnv/internal/discovery"
 	"github.com/0xA672/rnv/internal/github"
 	"github.com/0xA672/rnv/internal/inspection"
+	"github.com/0xA672/rnv/internal/lifecycle"
 	"github.com/0xA672/rnv/internal/report"
 	"github.com/0xA672/rnv/internal/retrieval"
 )
@@ -34,7 +35,7 @@ func (a *App) cmdShow(ctx context.Context, opt Options, client *github.Client, s
 		results = res.Jobs
 	}
 	rep := a.buildReport(resolved, jobs, results, findings, truncated)
-	if !a.jobsCachedAt.IsZero() && opt.Format == "text" {
+	if !a.jobsCachedAt.IsZero() && opt.Format == FormatText {
 		age := time.Since(a.jobsCachedAt)
 		if age < 0 {
 			age = 0
@@ -68,7 +69,7 @@ func (a *App) cmdJobs(_ context.Context, opt Options, _ *github.Client, _ *cache
 		jobs = filtered
 	}
 	rep := a.buildReport(resolved, jobs, nil, nil, nil)
-	if opt.Format == "json" {
+	if opt.Format == FormatJSON {
 		data, err := json.MarshalIndent(rep.Jobs, "", "  ")
 		if err != nil {
 			a.errorf("rnv: %v", err)
@@ -77,7 +78,7 @@ func (a *App) cmdJobs(_ context.Context, opt Options, _ *github.Client, _ *cache
 		fmt.Fprintf(a.Stdout, "%s\n", data)
 		return a.checkConclusion(resolved, opt)
 	}
-	if opt.Format == "llm" {
+	if opt.Format == FormatLLM {
 		rep.WriteLLM(a.Stdout)
 		return a.checkConclusion(resolved, opt)
 	}
@@ -85,10 +86,10 @@ func (a *App) cmdJobs(_ context.Context, opt Options, _ *github.Client, _ *cache
 	st := report.Style{Color: a.useColor(opt)}
 	run := resolved.Selection.Run
 	fmt.Fprintf(a.Stdout, "Run #%d attempt %d in %s — %s (%s)\n\n",
-		runNumberOf(run), run.Attempt, resolved.Repo, run.WorkflowLabel(), orUnknown(run.Conclusion))
+		runNumberOf(run), run.Attempt, resolved.Repo, run.WorkflowLabel(), orUnknown(string(run.Conclusion)))
 	var passed, failed, cancelled, skipped, other int
 	for _, j := range jobs {
-		badge := st.StatusBadge(j.Conclusion, j.Status)
+		badge := st.StatusBadge(string(j.Conclusion), string(j.Status))
 		line := fmt.Sprintf("  %s %s", badge, j.Name)
 		if steps := j.FailedSteps(); len(steps) > 0 {
 			names := make([]string, 0, len(steps))
@@ -98,14 +99,14 @@ func (a *App) cmdJobs(_ context.Context, opt Options, _ *github.Client, _ *cache
 			line += "   failed steps: " + strings.Join(names, ", ")
 		}
 		fmt.Fprintln(a.Stdout, line)
-		switch j.Conclusion {
-		case "success":
+		switch {
+		case j.Conclusion.Succeeded():
 			passed++
-		case "failure", "timed_out", "startup_failure":
+		case j.Conclusion.Failed():
 			failed++
-		case "cancelled":
+		case j.Conclusion == lifecycle.ConclusionCancelled:
 			cancelled++
-		case "skipped":
+		case j.Conclusion == lifecycle.ConclusionSkipped:
 			skipped++
 		default:
 			other++
@@ -143,14 +144,14 @@ func (a *App) cmdJob(ctx context.Context, opt Options, client *github.Client, st
 	rep := a.buildReport(resolved, selected, res.Jobs, findings, truncated)
 	jobReport := rep.Jobs[0]
 
-	if opt.Format == "json" {
+	if opt.Format == FormatJSON {
 		data, err := json.MarshalIndent(jobReport, "", "  ")
 		if err != nil {
 			a.errorf("rnv: %v", err)
 			return ExitFailure
 		}
 		fmt.Fprintf(a.Stdout, "%s\n", data)
-	} else if opt.Format == "llm" {
+	} else if opt.Format == FormatLLM {
 		rep.WriteLLM(a.Stdout)
 	} else {
 		a.printJobDetail(ctx, job, jobReport, res.Jobs[0].Path, opt)
@@ -182,7 +183,7 @@ func (a *App) printJobDetail(ctx context.Context, job github.Job, jr report.Job,
 		printf("  (no steps recorded)\n")
 	}
 	for _, s := range job.Steps {
-		printf("  %s %s\n", st.StatusBadge(s.Conclusion, s.Status), s.Name)
+		printf("  %s %s\n", st.StatusBadge(string(s.Conclusion), string(s.Status)), s.Name)
 	}
 
 	if len(jr.Findings) > 0 {
@@ -192,7 +193,7 @@ func (a *App) printJobDetail(ctx context.Context, job github.Job, jr report.Job,
 		}
 	}
 
-	if jr.LogStatus == string(retrieval.Complete) || jr.LogStatus == string(retrieval.Partial) {
+	if jr.LogStatus == string(report.LogStatusComplete) || jr.LogStatus == string(report.LogStatusPartial) {
 		a.printLogTail(ctx, logPath, 20)
 	}
 }
@@ -251,7 +252,7 @@ func (f *findingsScan) add(res retrieval.JobResult) {
 	if !res.State.Retrieved() || res.Path == "" {
 		return
 	}
-	if f.opt.Findings != FindingsAll && !conclusionFailed(res.Job.Conclusion) {
+	if f.opt.Findings != FindingsAll && !res.Job.Conclusion.Failed() {
 		return
 	}
 	f.wg.Add(1)
@@ -309,24 +310,19 @@ func findingsParallelism(opt Options) int {
 // conclusionFailed reports whether a job's conclusion counts as a failure for
 // the purpose of selecting logs to scan.
 func conclusionFailed(conclusion string) bool {
-	switch conclusion {
-	case "failure", "timed_out", "startup_failure":
-		return true
-	default:
-		return false
-	}
+	return lifecycle.Conclusion(conclusion).Failed()
 }
 
 func (a *App) writeReport(rep *report.Report, opt Options) int {
 	switch opt.Format {
-	case "json":
+	case FormatJSON:
 		data, err := rep.JSON()
 		if err != nil {
 			a.errorf("rnv: cannot render JSON: %v", err)
 			return ExitFailure
 		}
 		a.Stdout.Write(data)
-	case "llm":
+	case FormatLLM:
 		rep.WriteLLM(a.Stdout)
 	default:
 		rep.WriteText(a.Stdout, report.Style{Color: a.useColor(opt)})
@@ -346,11 +342,10 @@ func (a *App) checkConclusion(resolved discovery.Resolved, opt Options) int {
 	if !opt.Check {
 		return ExitOK
 	}
-	switch resolved.Selection.Run.Conclusion {
-	case "success", "skipped", "neutral":
+	if resolved.Selection.Run.Conclusion.Succeeded() {
 		return ExitOK
 	}
-	a.errorf("rnv: CI conclusion is %s (--check)", orUnknown(resolved.Selection.Run.Conclusion))
+	a.errorf("rnv: CI conclusion is %s (--check)", orUnknown(string(resolved.Selection.Run.Conclusion)))
 	return ExitFailure
 }
 

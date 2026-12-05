@@ -839,7 +839,7 @@ func (a *App) cmdExport(ctx context.Context, opt Options, client *github.Client,
 // `logs` has no such summary: it streams log content on stdout.
 func (a *App) printExportSummary(rep *report.Report, sum report.ExportSummary, opt Options) {
 	switch opt.Format {
-	case "json":
+	case FormatJSON:
 		data, err := json.MarshalIndent(sum, "", "  ")
 		if err != nil {
 			a.errorf("rnv: cannot render JSON: %v", err)
@@ -847,7 +847,7 @@ func (a *App) printExportSummary(rep *report.Report, sum report.ExportSummary, o
 		}
 		fmt.Fprintf(a.Stdout, "%s\n", data)
 		return
-	case "llm":
+	case FormatLLM:
 		// The report is the whole stdout payload for this format: returning here
 		// keeps the human summary below off the report's stream.
 		a.errorf("rnv: wrote %d files to %s", len(sum.Files), sum.Path)

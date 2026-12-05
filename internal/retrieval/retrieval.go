@@ -633,26 +633,41 @@ func CountLines(data []byte) int {
 }
 
 func (r *Result) summarize() {
-	retrieved, complete := 0, 0
+	r.Status = OverallState(r.Jobs)
+	retrieved := 0
 	for _, j := range r.Jobs {
-		switch j.State {
-		case Complete:
-			retrieved++
-			complete++
-		case Partial:
+		if j.State.Retrieved() {
 			retrieved++
 		}
 	}
 	r.Retrieved = retrieved
+}
+
+// OverallState derives the aggregate retrieval status from a set of per-job
+// results. It is the single source of truth for the report's retrieval
+// status: both [Result.summarize] and the report builder delegate here, so
+// the two cannot disagree about what "partial" or "complete" means.
+func OverallState(results []JobResult) State {
+	if len(results) == 0 {
+		return Complete
+	}
+	complete, retrieved := 0, 0
+	for _, j := range results {
+		switch j.State {
+		case Complete:
+			complete++
+			retrieved++
+		case Partial:
+			retrieved++
+		}
+	}
 	switch {
-	case r.Total == 0:
-		r.Status = Complete
-	case complete == r.Total:
-		r.Status = Complete
-	case retrieved == 0:
-		r.Status = Failed
+	case complete == len(results):
+		return Complete
+	case retrieved > 0:
+		return Partial
 	default:
-		r.Status = Partial
+		return Failed
 	}
 }
 

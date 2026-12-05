@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+
+	"github.com/0xA672/rnv/internal/lifecycle"
 )
 
 // Style controls terminal decoration. Color never carries meaning on its own.
@@ -40,31 +42,11 @@ func (s Style) Warn(text string) string   { return s.paint(ansiYellow, text) }
 func (s Style) Accent(text string) string { return s.paint(ansiCyan, text) }
 
 // ConclusionLabel maps a conclusion (or status, when unfinished) to a short
-// upper-case label that is meaningful without color.
+// upper-case label that is meaningful without color. It delegates to the
+// lifecycle package so every badge, header and transcript agrees on the
+// vocabulary.
 func ConclusionLabel(conclusion, status string) string {
-	switch conclusion {
-	case "success":
-		return "PASS"
-	case "failure", "timed_out", "startup_failure":
-		return "FAIL"
-	case "skipped":
-		return "SKIP"
-	case "cancelled":
-		return "CANCEL"
-	case "neutral":
-		return "NEUTRAL"
-	case "action_required":
-		return "ACTION"
-	}
-	switch status {
-	case "in_progress":
-		return "RUN"
-	case "queued", "waiting", "pending", "requested":
-		return "QUEUE"
-	case "completed":
-		return "DONE"
-	}
-	return "UNKNOWN"
+	return lifecycle.ConclusionLabel(lifecycle.Conclusion(conclusion), lifecycle.Status(status))
 }
 
 func labelStyle(label string) string {
@@ -123,7 +105,7 @@ func (r *Report) WriteText(w io.Writer, st Style) {
 		printf("\n%s\n", st.paint(ansiBold, "Jobs"))
 		for _, j := range r.Jobs {
 			line := fmt.Sprintf("  %s %s", st.StatusBadge(j.Conclusion, j.Status), j.Name)
-			if j.LogStatus != "" && j.LogStatus != "complete" && j.LogStatus != "not-retrieved" {
+			if j.LogStatus != "" && j.LogStatus != string(LogStatusComplete) && j.LogStatus != string(LogStatusNotRetrieved) {
 				line += st.paint(ansiDim, " (log "+j.LogStatus+")")
 			}
 			printf("%s\n", line)
@@ -148,7 +130,7 @@ func (r *Report) WriteText(w io.Writer, st Style) {
 		}
 	}
 
-	if r.Retrieval.Status != "" && r.Retrieval.Status != "not-attempted" {
+	if r.Retrieval.Status != "" && r.Retrieval.Status != string(RetrievalNotAttempted) {
 		printf("\n%s\n", st.paint(ansiBold, "Logs"))
 		printf("  %d / %d available jobs retrieved%s\n", r.Retrieval.RetrievedJobs, r.Retrieval.TotalJobs,
 			completenessNote(r))
@@ -183,12 +165,13 @@ func (r *Report) WriteText(w io.Writer, st Style) {
 func jobSummary(jobs []Job) string {
 	var passed, failed, notRun, other int
 	for _, j := range jobs {
-		switch j.Conclusion {
-		case "success":
+		c := lifecycle.Conclusion(j.Conclusion)
+		switch {
+		case c.Succeeded():
 			passed++
-		case "failure", "timed_out", "startup_failure":
+		case c.Failed():
 			failed++
-		case "skipped", "cancelled":
+		case c == lifecycle.ConclusionCancelled || c == lifecycle.ConclusionSkipped:
 			notRun++
 		default:
 			// Everything else is still a listed job: neutral, action_required, the
@@ -215,25 +198,19 @@ func jobSummary(jobs []Job) string {
 }
 
 func completenessNote(r *Report) string {
-	switch r.Retrieval.Status {
-	case "complete":
+	switch RetrievalStatusValue(r.Retrieval.Status) {
+	case RetrievalComplete:
 		return ""
-	case "partial":
+	case RetrievalPartial:
 		return "  (partial: some logs were unavailable)"
-	case "failed":
+	case RetrievalFailed:
 		return "  (failed: no logs could be retrieved)"
 	}
 	return ""
 }
 
 func conclusionColor(conclusion string) string {
-	switch conclusion {
-	case "success":
-		return ansiGreen
-	case "failure", "timed_out", "startup_failure":
-		return ansiRed
-	}
-	return ansiYellow
+	return lifecycle.ConclusionColor(lifecycle.Conclusion(conclusion))
 }
 
 func short(sha string) string {

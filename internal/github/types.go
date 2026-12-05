@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/0xA672/rnv/internal/lifecycle"
 )
 
 // Repo identifies a GitHub repository.
@@ -43,19 +45,19 @@ type Run struct {
 	WorkflowID   int64     `json:"workflow_id"`
 	Name         string    `json:"name"`
 	Path         string    `json:"path"`
-	HeadSHA      string    `json:"head_sha"`
-	HeadBranch   string    `json:"head_branch"`
-	Event        string    `json:"event"`
-	Status       string    `json:"status"`
-	Conclusion   string    `json:"conclusion"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
-	RunStartedAt time.Time `json:"run_started_at"`
-	HTMLURL      string    `json:"html_url"`
+	HeadSHA      string               `json:"head_sha"`
+	HeadBranch   string               `json:"head_branch"`
+	Event        string               `json:"event"`
+	Status       lifecycle.Status     `json:"status"`
+	Conclusion   lifecycle.Conclusion `json:"conclusion"`
+	CreatedAt    time.Time            `json:"created_at"`
+	UpdatedAt    time.Time            `json:"updated_at"`
+	RunStartedAt time.Time            `json:"run_started_at"`
+	HTMLURL      string               `json:"html_url"`
 }
 
 // Complete reports whether the run finished executing.
-func (r Run) Complete() bool { return r.Status == "completed" }
+func (r Run) Complete() bool { return r.Status.Complete() }
 
 // WorkflowLabel is the most specific human label available for the workflow.
 func (r Run) WorkflowLabel() string {
@@ -78,36 +80,32 @@ func (r Run) ShortSHA() string {
 
 // Step is one step inside a job.
 type Step struct {
-	Number      int        `json:"number"`
-	Name        string     `json:"name"`
-	Status      string     `json:"status"`
-	Conclusion  string     `json:"conclusion"`
-	StartedAt   *time.Time `json:"started_at"`
-	CompletedAt *time.Time `json:"completed_at"`
+	Number      int                  `json:"number"`
+	Name        string               `json:"name"`
+	Status      lifecycle.Status     `json:"status"`
+	Conclusion  lifecycle.Conclusion `json:"conclusion"`
+	StartedAt   *time.Time           `json:"started_at"`
+	CompletedAt *time.Time           `json:"completed_at"`
 }
 
 // Failed reports whether the step did not succeed.
-func (s Step) Failed() bool {
-	return s.Conclusion == "failure" || s.Conclusion == "timed_out" || s.Conclusion == "startup_failure"
-}
+func (s Step) Failed() bool { return s.Conclusion.Failed() }
 
 // Job is one job of a workflow run attempt.
 type Job struct {
-	ID          int64      `json:"id"`
-	RunID       int64      `json:"run_id"`
-	RunAttempt  int        `json:"run_attempt"`
-	Name        string     `json:"name"`
-	Status      string     `json:"status"`
-	Conclusion  string     `json:"conclusion"`
-	StartedAt   *time.Time `json:"started_at"`
-	CompletedAt *time.Time `json:"completed_at"`
-	Steps       []Step     `json:"steps"`
+	ID          int64                `json:"id"`
+	RunID       int64                `json:"run_id"`
+	RunAttempt  int                  `json:"run_attempt"`
+	Name        string               `json:"name"`
+	Status      lifecycle.Status     `json:"status"`
+	Conclusion  lifecycle.Conclusion `json:"conclusion"`
+	StartedAt   *time.Time           `json:"started_at"`
+	CompletedAt *time.Time           `json:"completed_at"`
+	Steps       []Step               `json:"steps"`
 }
 
 // Failed reports whether the job did not succeed.
-func (j Job) Failed() bool {
-	return j.Conclusion == "failure" || j.Conclusion == "timed_out" || j.Conclusion == "startup_failure"
-}
+func (j Job) Failed() bool { return j.Conclusion.Failed() }
 
 // FailedSteps returns the failed steps in declaration order.
 func (j Job) FailedSteps() []Step {
@@ -121,7 +119,7 @@ func (j Job) FailedSteps() []Step {
 }
 
 // Complete reports whether the job finished executing.
-func (j Job) Complete() bool { return j.Status == "completed" }
+func (j Job) Complete() bool { return j.Status.Complete() }
 
 type runsPage struct {
 	TotalCount   int   `json:"total_count"`

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/0xA672/rnv/internal/github"
+	"github.com/0xA672/rnv/internal/lifecycle"
 )
 
 func run(id int64, sha, branch, event, workflow, conclusion string, created time.Time) github.Run {
@@ -13,7 +14,7 @@ func run(id int64, sha, branch, event, workflow, conclusion string, created time
 		ID: id, RunNumber: id, Attempt: 1, WorkflowID: 7, Name: workflow,
 		Path:    ".github/workflows/" + workflow + ".yml",
 		HeadSHA: sha, HeadBranch: branch, Event: event,
-		Status: "completed", Conclusion: conclusion, CreatedAt: created,
+		Status: lifecycle.StatusCompleted, Conclusion: lifecycle.Conclusion(conclusion), CreatedAt: created,
 	}
 }
 

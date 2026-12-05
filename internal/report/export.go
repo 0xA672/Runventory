@@ -138,7 +138,7 @@ func (r *Report) PrepareExport() {
 	for i := range r.Jobs {
 		j := &r.Jobs[i]
 		switch j.LogStatus {
-		case "missing", "failed", "not-retrieved", "":
+		case string(LogStatusMissing), string(LogStatusFailed), string(LogStatusNotRetrieved), "":
 			continue
 		}
 		j.LogFile = "jobs/" + slugs[j.ID] + ".log"

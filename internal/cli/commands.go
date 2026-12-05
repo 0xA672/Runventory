@@ -100,7 +100,9 @@ func (a *App) cmdJobs(_ context.Context, opt Options, _ *github.Client, _ *cache
 		}
 		fmt.Fprintln(a.Stdout, line)
 		switch {
-		case j.Conclusion.Succeeded():
+		case j.Conclusion == lifecycle.ConclusionSuccess:
+			// A genuine success only: a skipped job never ran, so it must not
+			// inflate the passed count.
 			passed++
 		case j.Conclusion.Failed():
 			failed++

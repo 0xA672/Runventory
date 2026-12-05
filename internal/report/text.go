@@ -167,7 +167,9 @@ func jobSummary(jobs []Job) string {
 	for _, j := range jobs {
 		c := lifecycle.Conclusion(j.Conclusion)
 		switch {
-		case c.Succeeded():
+		case c == lifecycle.ConclusionSuccess:
+			// Only a genuine success counts as "passed": skipped jobs never
+			// ran, so lumping them in here would flatter the summary.
 			passed++
 		case c.Failed():
 			failed++

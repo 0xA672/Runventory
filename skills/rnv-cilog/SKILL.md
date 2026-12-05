@@ -18,17 +18,49 @@ an LLM can ingest.
 # Verify binary
 rnv --version            # prints "rnv 0.1.0"
 rnv --help               # full usage
-
-# Auth: public repos need nothing. Private repos need a token, in priority order:
-#   1. --token <t>        (explicit, highest)
-#   2. $GH_TOKEN          (env)
-#   3. $GITHUB_TOKEN      (env)
-#   4. gh auth token      (gh CLI, if installed; last resort)
-export GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null)}"
 ```
 
-In an agent/CI sandbox, `GH_TOKEN` or the GitHub Actions `GITHUB_TOKEN` secret is
-usually already in the environment; you rarely need to configure anything.
+### Quick start: get a token and run it
+
+Public repositories need no token at all — `rnv` works as-is. For private repos,
+exactly one line wires up auth from the GitHub CLI you already use:
+
+```bash
+# One-time: hand rnv the token that `gh` already has authenticated with
+export GH_TOKEN=$(gh auth token)
+```
+
+`GH_TOKEN` is the **second-highest** priority token source in `rnv` (after an explicit
+`--token`), so this single export is enough — `rnv` picks it up automatically on every
+later run in that shell. No other config is required.
+
+Then run it:
+
+```bash
+# Most relevant run for the current branch + commit
+rnv
+
+# Or the latest failed run (the usual debugging start)
+rnv --failed
+```
+
+> Make it permanent: add the export to your shell rc (`~/.bashrc`, `~/.zshrc`, …) or
+> your agent/CI environment. In a GitHub Actions job the `GITHUB_TOKEN` secret is
+> usually already present, so the export is unnecessary there.
+
+### Token priority (full reference)
+
+If more than one source is set, `rnv` resolves in this order (first non-empty wins):
+
+1. `--token <t>` — explicit flag, highest
+2. `$GH_TOKEN` — environment
+3. `$GITHUB_TOKEN` — environment
+4. `gh auth token` — the `gh` CLI, last resort (only if installed)
+
+```bash
+export GH_TOKEN=$(gh auth token)   # sets #2; overrides #3 and #4 in the same shell
+```
+
 
 ## Core workflow
 

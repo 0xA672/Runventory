@@ -32,6 +32,24 @@ rnv --version
 rnv --help
 ```
 
+### Your first run
+
+```bash
+# Public repos: nothing else to do — just run
+rnv
+rnv --failed
+
+# Private repos: wire up a token from the GitHub CLI you already use (one line)
+export GH_TOKEN=$(gh auth token)
+rnv --failed
+```
+
+Public repositories work with **no token at all**. For private ones, `GH_TOKEN` is
+enough — `rnv` reads it automatically (full priority: `--token` > `GH_TOKEN` >
+`GITHUB_TOKEN` > `gh auth token`). Make it permanent by adding the export to your
+shell rc or CI environment.
+
+
 > **Windows:** the binary is named `rnv.exe`.
 >
 > **No release assets yet.** `@latest` resolves the module, not a tag — install from a

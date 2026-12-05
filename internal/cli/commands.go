@@ -252,7 +252,7 @@ func (f *findingsScan) add(res retrieval.JobResult) {
 	if !res.State.Retrieved() || res.Path == "" {
 		return
 	}
-	if f.opt.Findings != FindingsAll && !res.Job.Conclusion.Failed() {
+	if f.opt.Findings != FindingsAllJobs && !res.Job.Conclusion.Failed() {
 		return
 	}
 	f.wg.Add(1)
